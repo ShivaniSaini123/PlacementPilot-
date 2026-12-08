@@ -1,10 +1,18 @@
 """PlacementPilot custom agent engine package."""
 
 from app.agents.agent import PlacementPilotAgent
+from app.agents.decision_protocol import (
+    AgentDecision,
+    DecisionAction,
+    LLMDecisionParser,
+)
 from app.agents.evaluator import StepEvaluator
 from app.agents.exceptions import (
     AgentError,
+    DecisionParseError,
+    DecisionProtocolError,
     DuplicateToolError,
+    InvalidDecisionError,
     MaxIterationsExceededError,
     ToolError,
     ToolExecutionError,
@@ -14,6 +22,7 @@ from app.agents.exceptions import (
 )
 from app.agents.executor import StepExecutor
 from app.agents.planner import DeterministicPlanner
+from app.agents.prompt_builder import DecisionPrompt, DecisionPromptBuilder
 from app.agents.state import (
     AgentState,
     AgentStatus,
@@ -31,6 +40,11 @@ __all__ = [
     "DeterministicPlanner",
     "StepExecutor",
     "StepEvaluator",
+    "DecisionAction",
+    "AgentDecision",
+    "LLMDecisionParser",
+    "DecisionPrompt",
+    "DecisionPromptBuilder",
     "AgentState",
     "AgentStatus",
     "StepStatus",
@@ -41,6 +55,9 @@ __all__ = [
     "ExecutionTraceEntry",
     "StudentProfile",
     "AgentError",
+    "DecisionProtocolError",
+    "DecisionParseError",
+    "InvalidDecisionError",
     "ToolError",
     "DuplicateToolError",
     "ToolNotFoundError",

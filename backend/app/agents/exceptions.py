@@ -31,3 +31,15 @@ class UnsupportedGoalError(AgentError):
 
 class MaxIterationsExceededError(AgentError):
     """Raised when an agent run reaches its configured maximum iteration limit."""
+
+
+class DecisionProtocolError(AgentError):
+    """Base exception for LLM agent decision protocol errors."""
+
+
+class DecisionParseError(DecisionProtocolError):
+    """Raised when raw LLM output cannot be parsed as a single JSON object."""
+
+
+class InvalidDecisionError(DecisionProtocolError):
+    """Raised when a parsed LLM decision violates protocol schema or rules."""
