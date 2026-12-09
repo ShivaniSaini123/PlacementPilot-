@@ -1,16 +1,19 @@
 """Pydantic v2 request and response schemas for the agent HTTP API."""
 
-from typing import List, Optional
+from typing import Any, List, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app.agents.state import (
     AgentState,
     AgentStatus,
     ExecutionTraceEntry,
+    MAX_ITERATIONS,
+    MIN_ITERATIONS,
     Observation,
     PlanStep,
     StudentProfile,
+    validate_max_iterations,
 )
 
 
@@ -31,10 +34,15 @@ class AgentRunRequest(BaseModel):
     )
     max_iterations: int = Field(
         default=5,
-        ge=1,
-        le=20,
-        description="Maximum number of agent loop iterations permitted.",
+        ge=MIN_ITERATIONS,
+        le=MAX_ITERATIONS,
+        description="Maximum number of agent loop iterations permitted (1-20).",
     )
+
+    @field_validator("max_iterations", mode="before")
+    @classmethod
+    def _validate_request_max_iterations(cls, value: Any) -> int:
+        return validate_max_iterations(value, field_name="max_iterations")
 
 
 class AgentRunResponse(BaseModel):

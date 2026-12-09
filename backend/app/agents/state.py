@@ -4,7 +4,40 @@ from enum import Enum
 from typing import Any, Dict, List, Optional
 from uuid import uuid4
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+MIN_ITERATIONS = 1
+MAX_ITERATIONS = 20
+
+
+def validate_max_iterations(
+    value: Any,
+    *,
+    field_name: str = "max_iterations",
+) -> int:
+    """Strictly validate max_iterations as an int in [1, 20], rejecting bool/float/str."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(
+            f"{field_name} must be an integer between {MIN_ITERATIONS} and "
+            f"{MAX_ITERATIONS}, got {type(value).__name__}."
+        )
+    if not (MIN_ITERATIONS <= value <= MAX_ITERATIONS):
+        raise ValueError(
+            f"{field_name} must be between {MIN_ITERATIONS} and {MAX_ITERATIONS}, "
+            f"got {value}."
+        )
+    return value
+
+
+def validate_iteration_count(value: Any) -> int:
+    """Strictly validate iteration_count as a non-negative integer (no bool/float/str)."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(
+            f"iteration_count must be a non-negative integer, got {type(value).__name__}."
+        )
+    if value < 0:
+        raise ValueError(f"iteration_count must be >= 0, got {value}.")
+    return value
 
 
 class AgentStatus(str, Enum):
@@ -76,10 +109,13 @@ class Observation(BaseModel):
 
 
 class ExecutionTraceEntry(BaseModel):
-    """Structured record of one tool execution attempt for auditability and UI display."""
+    """Structured record of one agent iteration or tool execution attempt."""
 
     step_number: int = Field(..., ge=1)
-    tool_name: str
+    iteration: Optional[int] = Field(default=None, ge=1)
+    decision_action: Optional[str] = Field(default=None)
+    decision_reasoning: Optional[str] = Field(default=None)
+    tool_name: Optional[str] = Field(default=None)
     tool_arguments: Dict[str, Any] = Field(default_factory=dict)
     status: StepStatus
     result: Optional[Dict[str, Any]] = None
@@ -106,9 +142,19 @@ class AgentState(BaseModel):
     observations: List[Observation] = Field(default_factory=list)
     final_response: Optional[str] = None
     iteration_count: int = Field(default=0, ge=0)
-    max_iterations: int = Field(default=5, ge=1)
+    max_iterations: int = Field(default=5, ge=MIN_ITERATIONS, le=MAX_ITERATIONS)
     errors: List[str] = Field(default_factory=list)
     error_code: Optional[str] = None
+
+    @field_validator("max_iterations", mode="before")
+    @classmethod
+    def _validate_max_iterations_field(cls, value: Any) -> int:
+        return validate_max_iterations(value, field_name="max_iterations")
+
+    @field_validator("iteration_count", mode="before")
+    @classmethod
+    def _validate_iteration_count_field(cls, value: Any) -> int:
+        return validate_iteration_count(value)
 
     @property
     def current_step(self) -> Optional[PlanStep]:

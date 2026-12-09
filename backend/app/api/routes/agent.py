@@ -3,13 +3,20 @@
 from fastapi import APIRouter, Depends, HTTPException, status
 
 from app.agents.agent import PlacementPilotAgent
+from app.core.config import get_settings
 from app.schemas.agent import AgentRunRequest, AgentRunResponse
 
 router = APIRouter(prefix="/api/agent", tags=["Agent"])
 
 
 def get_agent() -> PlacementPilotAgent:
-    """Dependency provider returning a configured PlacementPilotAgent instance."""
+    """Return an LLM-enabled agent when GROQ_API_KEY is configured, else deterministic."""
+    settings = get_settings()
+    if (
+        settings.groq_api_key is not None
+        and settings.groq_api_key.get_secret_value().strip()
+    ):
+        return PlacementPilotAgent(use_llm=True)
     return PlacementPilotAgent()
 
 
@@ -23,7 +30,7 @@ def run_agent(
     request: AgentRunRequest,
     agent: PlacementPilotAgent = Depends(get_agent),
 ) -> AgentRunResponse:
-    """Run the deterministic agent lifecycle and return plan, trace, and final response."""
+    """Run the PlacementPilot agent lifecycle and return plan, trace, and final response."""
     state = agent.run(
         goal=request.goal,
         student_profile=request.student_profile,

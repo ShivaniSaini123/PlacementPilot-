@@ -40,8 +40,10 @@ class StepExecutor:
                 error=error_message,
             )
             return trace, observation
-        except Exception as exc:
-            error_message = f"Unexpected error while executing '{step.tool_name}': {exc}"
+        except Exception:
+            error_message = (
+                f"Tool '{step.tool_name}' encountered an unexpected execution error."
+            )
             step.status = StepStatus.FAILED
             trace = ExecutionTraceEntry(
                 step_number=step.step_id,

@@ -2,22 +2,27 @@
 
 from typing import List, Optional
 
+from app.agents.decision_protocol import LLMDecisionParser
 from app.agents.evaluator import StepEvaluator
 from app.agents.exceptions import AgentError, UnsupportedGoalError
 from app.agents.executor import StepExecutor
+from app.agents.llm_controller import LLMAgentController
 from app.agents.planner import DeterministicPlanner
+from app.agents.prompt_builder import DecisionPromptBuilder
 from app.agents.state import (
     AgentState,
     AgentStatus,
     EvaluationDecision,
     StudentProfile,
+    validate_max_iterations,
 )
+from app.models.llm_base import BaseLLMClient
 from app.tools.placement_tools import create_default_tool_registry
 from app.tools.registry import ToolRegistry
 
 
 class PlacementPilotAgent:
-    """Orchestrates planning, tool execution, observation, evaluation, and replanning."""
+    """Orchestrates deterministic or LLM-driven tool execution under Python control."""
 
     def __init__(
         self,
@@ -26,12 +31,27 @@ class PlacementPilotAgent:
         executor: Optional[StepExecutor] = None,
         evaluator: Optional[StepEvaluator] = None,
         default_max_iterations: int = 5,
+        llm_client: Optional[BaseLLMClient] = None,
+        use_llm: bool = False,
+        prompt_builder: Optional[DecisionPromptBuilder] = None,
+        decision_parser: Optional[LLMDecisionParser] = None,
     ) -> None:
-        self.tool_registry = tool_registry or create_default_tool_registry()
+        self.tool_registry = (
+            tool_registry
+            if tool_registry is not None
+            else create_default_tool_registry()
+        )
         self.planner = planner or DeterministicPlanner()
         self.executor = executor or StepExecutor(self.tool_registry)
         self.evaluator = evaluator or StepEvaluator()
-        self.default_max_iterations = default_max_iterations
+        self.default_max_iterations = validate_max_iterations(
+            default_max_iterations,
+            field_name="default_max_iterations",
+        )
+        self.llm_client = llm_client
+        self.use_llm = use_llm or (llm_client is not None)
+        self.prompt_builder = prompt_builder
+        self.decision_parser = decision_parser
 
     def run(
         self,
@@ -39,10 +59,26 @@ class PlacementPilotAgent:
         student_profile: Optional[StudentProfile] = None,
         max_iterations: Optional[int] = None,
     ) -> AgentState:
-        """Run the full agent lifecycle for a user goal and return the final AgentState."""
-        effective_max_iterations = (
-            max_iterations if max_iterations is not None else self.default_max_iterations
+        """Run the agent lifecycle (LLM-driven when configured, otherwise deterministic)."""
+        effective_max_iterations = validate_max_iterations(
+            max_iterations if max_iterations is not None else self.default_max_iterations,
+            field_name="max_iterations",
         )
+
+        if self.use_llm:
+            controller = LLMAgentController(
+                llm_client=self.llm_client,
+                tool_registry=self.tool_registry,
+                executor=self.executor,
+                prompt_builder=self.prompt_builder,
+                decision_parser=self.decision_parser,
+                default_max_iterations=self.default_max_iterations,
+            )
+            return controller.run(
+                goal=goal,
+                student_profile=student_profile,
+                max_iterations=effective_max_iterations,
+            )
 
         state = AgentState(
             goal=goal,

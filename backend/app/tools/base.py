@@ -70,10 +70,10 @@ class BaseTool(ABC):
             result = self.execute(validated_args)
         except (ToolValidationError, ToolExecutionError):
             raise
-        except Exception as exc:
+        except Exception:
             raise ToolExecutionError(
-                f"Tool '{self.name}' failed during execution: {exc}"
-            ) from exc
+                f"Tool '{self.name}' encountered an unexpected execution error."
+            ) from None
 
         if not result.success:
             raise ToolExecutionError(

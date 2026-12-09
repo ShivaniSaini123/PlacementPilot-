@@ -21,6 +21,7 @@ from app.agents.exceptions import (
     UnsupportedGoalError,
 )
 from app.agents.executor import StepExecutor
+from app.agents.llm_controller import LLMAgentController
 from app.agents.planner import DeterministicPlanner
 from app.agents.prompt_builder import DecisionPrompt, DecisionPromptBuilder
 from app.agents.state import (
@@ -37,6 +38,7 @@ from app.agents.state import (
 
 __all__ = [
     "PlacementPilotAgent",
+    "LLMAgentController",
     "DeterministicPlanner",
     "StepExecutor",
     "StepEvaluator",
