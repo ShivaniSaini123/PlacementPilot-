@@ -595,7 +595,7 @@ def test_lazy_groq_configuration_error_captured_without_crashing(
 
 
 def test_fastapi_agent_endpoint_works_with_mocked_llm_client() -> None:
-    """POST /api/agent/run preserves its full response contract in LLM-driven mode."""
+    """POST /api/agent/run preserves the LLM response contract without exposing internals."""
     mock_llm = _ScriptedLLMClient(
         [
             _decision_json(
@@ -633,6 +633,7 @@ def test_fastapi_agent_endpoint_works_with_mocked_llm_client() -> None:
 
     assert response.status_code == 200
     body = response.json()
+
     assert body["run_id"]
     assert body["goal"] == "Show the sample placement opportunity overview"
     assert body["status"] == "completed"
@@ -647,6 +648,9 @@ def test_fastapi_agent_endpoint_works_with_mocked_llm_client() -> None:
     assert body["execution_trace"][1]["iteration"] == 2
     assert "ApexGrid Systems" in body["final_response"]
 
+    # Security: LLM reasoning and internal tool arguments must remain private.
+    assert "tool_arguments" not in str(body)
+    assert "decision_reasoning" not in str(body)
 
 def test_get_agent_selects_mode_based_on_groq_api_key(
     monkeypatch: pytest.MonkeyPatch,
@@ -1062,7 +1066,7 @@ def test_step_executor_sanitizes_unexpected_tool_exceptions_in_traces_and_api() 
 def test_placeholder_groq_api_key_returns_structured_configuration_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Configured placeholder GROQ_API_KEY fails cleanly in LLM mode without leaking the key."""
+    """Configured placeholder GROQ_API_KEY fails cleanly without leaking the key."""
     monkeypatch.setenv("GROQ_API_KEY", "your_groq_api_key_here")
     get_settings.cache_clear()
     try:
@@ -1076,6 +1080,8 @@ def test_placeholder_groq_api_key_returns_structured_configuration_failure(
     assert response.status_code == 200
     body = response.json()
     assert body["status"] == "failed"
-    assert len(body["errors"]) == 1
-    assert "GROQ_API_KEY" in body["errors"][0]
-    assert "your_groq_api_key_here" not in json.dumps(body)
+    assert body["errors"] == [
+        "The agent could not complete the requested operation."
+    ]
+    assert "GROQ_API_KEY" not in str(body)
+    assert "your_groq_api_key_here" not in str(body)

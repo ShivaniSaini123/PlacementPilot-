@@ -191,7 +191,7 @@ def test_maximum_iteration_limit_protection() -> None:
 
 
 def test_fastapi_agent_run_endpoint_eligible() -> None:
-    """POST /api/agent/run should return HTTP 200 and structured trace for valid request."""
+    """POST /api/agent/run returns structured data without exposing internal details."""
     response = client.post(
         "/api/agent/run",
         json={
@@ -206,15 +206,26 @@ def test_fastapi_agent_run_endpoint_eligible() -> None:
 
     assert response.status_code == 200
     body = response.json()
+
     assert body["run_id"]
     assert body["status"] == "completed"
     assert body["iteration_count"] == 2
     assert len(body["plan"]) == 2
     assert len(body["execution_trace"]) == 2
     assert len(body["observations"]) == 2
+
+    # Preserve the successful eligibility result.
     assert body["execution_trace"][1]["result"]["eligible"] is True
     assert "ELIGIBLE" in body["final_response"]
     assert body["errors"] == []
+
+    # Security: internal execution details must not appear in public API output.
+    assert "tool_arguments" not in str(body)
+    assert "decision_reasoning" not in str(body)
+
+    for entry in body["execution_trace"]:
+        assert "tool_arguments" not in entry
+        assert "decision_reasoning" not in entry
 
 
 def test_fastapi_agent_run_endpoint_ineligible() -> None:
@@ -271,7 +282,7 @@ def test_fastapi_agent_run_endpoint_validation_error_returns_422() -> None:
 
 
 def test_fastapi_agent_run_endpoint_handles_tool_failure_without_crashing() -> None:
-    """Tool runtime failures should return structured FAILED trace without 500 crash."""
+    """Tool runtime failures should return sanitized FAILED response without a 500 crash."""
     failing_registry = ToolRegistry()
     failing_registry.register(_AlwaysFailingOverviewTool())
     failing_registry.register(CheckEligibilityTool())
@@ -299,7 +310,12 @@ def test_fastapi_agent_run_endpoint_handles_tool_failure_without_crashing() -> N
     assert body["status"] == "failed"
     assert len(body["execution_trace"]) == 1
     assert body["execution_trace"][0]["status"] == "failed"
-    assert "Simulated upstream failure" in body["errors"][0]
+
+    # Public API must not expose internal tool exception details.
+    assert body["errors"] == [
+        "The agent could not complete the requested operation."
+    ]
+    assert "Simulated upstream failure" not in str(body)
 
 
 def test_fastapi_agent_run_endpoint_with_branch_alias() -> None:
