@@ -114,9 +114,10 @@ class Settings(BaseModel):
     auth_rate_limit_max_attempts: int = Field(default=20, ge=3, le=500)
     auth_rate_limit_window_seconds: int = Field(default=300, ge=10, le=3600)
 
-    # Transactional email delivery settings (Resend / SMTP / mock fallback)
+    # Transactional email delivery settings (Brevo / Resend / SMTP / mock fallback)
     email_provider: str = Field(default="auto")
     email_from: str = Field(default="no-reply@placementpilot.local")
+    brevo_api_key: Optional[SecretStr] = Field(default=None, repr=False)
     resend_api_key: Optional[SecretStr] = Field(default=None, repr=False)
     smtp_host: Optional[str] = Field(default=None)
     smtp_port: int = Field(default=587, ge=1, le=65535)
@@ -133,6 +134,7 @@ def get_settings() -> Settings:
     raw_jooble_api_key = _get_optional_env("JOOBLE_API_KEY")
     raw_database_url = _get_optional_env("DATABASE_URL")
     raw_auth_secret_key = _get_optional_env("AUTH_SECRET_KEY")
+    raw_brevo_api_key = _get_optional_env("BREVO_API_KEY")
     raw_resend_api_key = _get_optional_env("RESEND_API_KEY")
     raw_smtp_password = _get_optional_env("SMTP_PASSWORD")
     raw_smtp_tls = _get_optional_env("SMTP_USE_TLS")
@@ -197,6 +199,9 @@ def get_settings() -> Settings:
         auth_rate_limit_window_seconds=_get_int_env("AUTH_RATE_LIMIT_WINDOW_SECONDS", 300),
         email_provider=(_get_optional_env("EMAIL_PROVIDER") or "auto").lower(),
         email_from=_get_optional_env("EMAIL_FROM") or "no-reply@placementpilot.local",
+        brevo_api_key=(
+            SecretStr(raw_brevo_api_key) if raw_brevo_api_key is not None else None
+        ),
         resend_api_key=(
             SecretStr(raw_resend_api_key) if raw_resend_api_key is not None else None
         ),

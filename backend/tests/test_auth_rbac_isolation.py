@@ -1847,3 +1847,375 @@ def test_officer_notice_review_opportunity_type_and_tenant_rbac(
     )
     assert arch.status_code == 200
     assert arch.json()["status"] == "archived"
+
+
+# ===========================================================================
+# 9. Resend HTTPS Email Provider: Success, Sandbox 403, Domain 403, WAF 403 & Safe Logging
+# ===========================================================================
+
+
+def test_resend_provider_success_sandbox_restriction_and_safe_logging(
+    isolated_test_db: Session,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify ResendEmailProvider sends expected headers, classifies 403 causes safely,
+    never logs API keys/OTPs/recipient or owner emails, and preserves atomic DB rollback."""
+    import httpx
+    from app.services.email_service import ResendEmailProvider
+
+    secret_key = "re_test_SUPERSECRET_KEY_123456789"
+    recipient_email = "student.target@example.edu"
+    owner_email = "private.owner@gmail.com"
+    otp_sample = "482913"
+
+    provider = ResendEmailProvider(
+        api_key=f'"{secret_key}"',
+        from_email='"onboarding@resend.dev"',
+    )
+
+    # 1. HTTP 200 success -> explicit headers sent, zero secrets/PII in logs
+    ok_resp = MagicMock()
+    ok_resp.status_code = 200
+    ok_resp.content = b'{"id": "re_msg_001"}'
+    ok_resp.json.return_value = {"id": "re_msg_001"}
+
+    caplog.clear()
+    with caplog.at_level("INFO", logger="placementpilot.email"), patch(
+        "app.services.email_service.httpx.post", return_value=ok_resp
+    ) as mock_post:
+        res_ok = provider.send_email(
+            to_email=recipient_email,
+            subject="PlacementPilot OTP",
+            text_body=f"Your verification code is {otp_sample}",
+        )
+
+    assert res_ok.sent_remotely is True
+    assert res_ok.error is None
+    assert res_ok.error_code is None
+    assert res_ok.message_id == "re_msg_001"
+    sent_headers = mock_post.call_args.kwargs["headers"]
+    assert sent_headers["Authorization"] == f"Bearer {secret_key}"
+    assert sent_headers["Accept"] == "application/json"
+    assert sent_headers["User-Agent"].startswith("PlacementPilot/")
+    assert secret_key not in caplog.text
+    assert otp_sample not in caplog.text
+    assert recipient_email not in caplog.text
+    assert "from_domain=resend.dev" in caplog.text
+
+    # 2. HTTP 403 sandbox recipient restriction (onboarding@resend.dev -> non-owner)
+    sandbox_resp = MagicMock()
+    sandbox_resp.status_code = 403
+    sandbox_resp.content = b'{"statusCode": 403, "name": "validation_error"}'
+    sandbox_resp.json.return_value = {
+        "statusCode": 403,
+        "name": "validation_error",
+        "message": (
+            f"You can only send testing emails to your own email address ({owner_email}). "
+            "To send emails to other recipients, please verify a domain at resend.com/domains."
+        ),
+    }
+
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="placementpilot.email"), patch(
+        "app.services.email_service.httpx.post", return_value=sandbox_resp
+    ):
+        res_sandbox = provider.send_email(
+            to_email=recipient_email,
+            subject="PlacementPilot OTP",
+            text_body=f"Your verification code is {otp_sample}",
+        )
+
+    assert res_sandbox.sent_remotely is False
+    assert res_sandbox.error_code == "sandbox_recipient_restricted"
+    assert "error_code=sandbox_recipient_restricted" in caplog.text
+    assert "from_domain=resend.dev" in caplog.text
+    assert secret_key not in caplog.text
+    assert otp_sample not in caplog.text
+    assert recipient_email not in caplog.text
+    assert owner_email not in caplog.text
+
+    # 3. HTTP 403 unverified domain & HTTP 403 non-JSON WAF block & network error
+    domain_resp = MagicMock()
+    domain_resp.status_code = 403
+    domain_resp.content = b'{"name": "validation_error"}'
+    domain_resp.json.return_value = {
+        "name": "validation_error",
+        "message": "The example.edu domain is not verified.",
+    }
+    with patch("app.services.email_service.httpx.post", return_value=domain_resp):
+        assert provider.send_email(to_email=recipient_email, subject="s", text_body="b").error_code == "domain_not_verified"
+
+    waf_resp = MagicMock()
+    waf_resp.status_code = 403
+    waf_resp.content = b"<html>error code: 1010</html>"
+    waf_resp.json.side_effect = ValueError("not json")
+    with patch("app.services.email_service.httpx.post", return_value=waf_resp):
+        assert provider.send_email(to_email=recipient_email, subject="s", text_body="b").error_code == "waf_blocked"
+
+    with patch("app.services.email_service.httpx.post", side_effect=httpx.ConnectError("down")):
+        assert provider.send_email(to_email=recipient_email, subject="s", text_body="b").error_code == "network_error"
+
+    # 4. End-to-end registration rolls back atomically on Resend 403 & logs sanitized error_code
+    inst = _seed_institution(isolated_test_db, name="Resend Test Campus", code="RSND-01")
+    client = TestClient(app)
+    auth_rate_limiter.reset()
+    set_email_provider_override(provider)
+    try:
+        caplog.clear()
+        with caplog.at_level("INFO", logger="placementpilot.auth"), patch(
+            "app.services.email_service.httpx.post", return_value=sandbox_resp
+        ):
+            reg = client.post(
+                "/api/auth/register/student",
+                json={
+                    "full_name": "Resend Student",
+                    "email": "resend.student@rsnd.edu",
+                    "password": "Strong#Password1",
+                    "confirm_password": "Strong#Password1",
+                    "institution_code": inst.institution_code,
+                },
+            )
+    finally:
+        set_email_provider_override(get_mock_email_provider())
+
+    assert reg.status_code == 503
+    assert "code=sandbox_recipient_restricted" in caplog.text
+    assert secret_key not in caplog.text
+    assert owner_email not in caplog.text
+    assert "resend.student@rsnd.edu" not in caplog.text
+    isolated_test_db.expire_all()
+    assert isolated_test_db.query(UserRecord).filter_by(email="resend.student@rsnd.edu").first() is None
+
+
+# ===========================================================================
+# 10. Brevo HTTPS Email Provider: Success, Error Codes, Config Resolution & OTP Flow
+# ===========================================================================
+
+
+def test_brevo_provider_success_errors_safe_logging_and_signup_flow(
+    isolated_test_db: Session,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify BrevoEmailProvider integrates cleanly with httpx, enforces fail-closed
+    config resolution, logs zero secrets/OTPs/PII, and preserves full student OTP signup."""
+    from types import SimpleNamespace
+    import httpx
+    from pydantic import SecretStr
+    from app.services import email_service as es
+    from app.services.email_service import BrevoEmailProvider, MisconfiguredEmailProvider
+
+    secret_key = "xkeysib-SUPERSECRET-BREVO-KEY-987654321"
+    sender_gmail = "placementpilot.sender@gmail.com"
+    recipient_email = "arbitrary.student@university.edu"
+    otp_sample = "739204"
+
+    # 1. Plain Gmail sender & Display-Name sender parsing + HTTP 201 success
+    provider = BrevoEmailProvider(
+        api_key=f'"{secret_key}"',
+        from_email=f"PlacementPilot <{sender_gmail}>",
+    )
+    ok_resp = MagicMock()
+    ok_resp.status_code = 201
+    ok_resp.content = b'{"messageId": "<20261211.brevo@smtp-relay.mailin.fr>"}'
+    ok_resp.json.return_value = {"messageId": "<20261211.brevo@smtp-relay.mailin.fr>"}
+
+    caplog.clear()
+    with caplog.at_level("INFO", logger="placementpilot.email"), patch(
+        "app.services.email_service.httpx.post", return_value=ok_resp
+    ) as mock_post:
+        res_ok = provider.send_email(
+            to_email=recipient_email,
+            subject="PlacementPilot — Verify your campus email address",
+            text_body=f"Your PlacementPilot email verification code is: {otp_sample}",
+            html_body=f"<p>Code: <strong>{otp_sample}</strong></p>",
+        )
+
+    assert res_ok.provider == "brevo"
+    assert res_ok.sent_remotely is True
+    assert res_ok.delivery_mode == "live"
+    assert res_ok.error is None
+    assert res_ok.error_code is None
+    assert res_ok.message_id == "<20261211.brevo@smtp-relay.mailin.fr>"
+
+    call_url = mock_post.call_args.args[0]
+    sent_headers = mock_post.call_args.kwargs["headers"]
+    sent_json = mock_post.call_args.kwargs["json"]
+    assert call_url == "https://api.brevo.com/v3/smtp/email"
+    assert sent_headers["api-key"] == secret_key
+    assert sent_headers["Accept"] == "application/json"
+    assert sent_headers["Content-Type"] == "application/json"
+    assert sent_headers["User-Agent"].startswith("PlacementPilot/")
+    assert sent_json["sender"] == {"name": "PlacementPilot", "email": sender_gmail}
+    assert sent_json["to"] == [{"email": recipient_email}]
+    assert otp_sample in sent_json["textContent"]
+    assert otp_sample in sent_json["htmlContent"]
+    assert secret_key not in caplog.text
+    assert otp_sample not in caplog.text
+    assert recipient_email not in caplog.text
+    assert sender_gmail not in caplog.text
+    assert "from_domain=gmail.com" in caplog.text
+
+    # Plain email without display name defaults sender.name to PlacementPilot
+    plain_provider = BrevoEmailProvider(api_key=secret_key, from_email=sender_gmail)
+    with patch("app.services.email_service.httpx.post", return_value=ok_resp) as mock_plain:
+        assert plain_provider.send_email(to_email=recipient_email, subject="s", text_body="b").sent_remotely is True
+    assert mock_plain.call_args.kwargs["json"]["sender"] == {
+        "name": "PlacementPilot",
+        "email": sender_gmail,
+    }
+
+    # 2. Error classification (401, 400 unverified sender, 403, 429, 402, network error)
+    def _mock_err(status_code: int, body: dict):
+        r = MagicMock()
+        r.status_code = status_code
+        r.content = b"{}"
+        r.json.return_value = body
+        return r
+
+    cases = [
+        (401, {"code": "unauthorized", "message": "Key not found"}, "invalid_api_key"),
+        (400, {"code": "invalid_parameter", "message": "Sender email is not valid or verified"}, "unverified_sender"),
+        (403, {"code": "permission_denied", "message": "IP not whitelisted"}, "permission_denied"),
+        (429, {"code": "too_many_requests", "message": "Rate limit exceeded"}, "rate_limited"),
+        (402, {"code": "not_enough_credits", "message": "Not enough credits"}, "quota_exceeded"),
+    ]
+    for sc, body, expected_code in cases:
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="placementpilot.email"), patch(
+            "app.services.email_service.httpx.post", return_value=_mock_err(sc, body)
+        ):
+            out = provider.send_email(to_email=recipient_email, subject="s", text_body=otp_sample)
+        assert out.sent_remotely is False
+        assert out.error_code == expected_code
+        assert f"error_code={expected_code}" in caplog.text
+        assert secret_key not in caplog.text
+        assert otp_sample not in caplog.text
+        assert recipient_email not in caplog.text
+
+    with patch("app.services.email_service.httpx.post", side_effect=httpx.ConnectError("offline")):
+        net_out = provider.send_email(to_email=recipient_email, subject="s", text_body="b")
+        assert net_out.sent_remotely is False
+        assert net_out.error_code == "network_error"
+
+    # 3. get_email_provider() fail-closed resolution for EMAIL_PROVIDER=brevo
+    set_email_provider_override(None)
+    try:
+        good_settings = SimpleNamespace(
+            email_provider="brevo",
+            brevo_api_key=SecretStr(secret_key),
+            resend_api_key=None,
+            smtp_host=None,
+            smtp_port=587,
+            smtp_username=None,
+            smtp_password=None,
+            smtp_use_tls=True,
+            email_from=sender_gmail,
+            environment="production",
+        )
+        with patch.object(es, "get_settings", return_value=good_settings):
+            resolved = es.get_email_provider()
+            assert isinstance(resolved, BrevoEmailProvider)
+
+        bad_sender_settings = SimpleNamespace(**{**good_settings.__dict__, "email_from": "no-reply@placementpilot.local"})
+        with patch.object(es, "get_settings", return_value=bad_sender_settings):
+            resolved_bad = es.get_email_provider()
+            assert isinstance(resolved_bad, MisconfiguredEmailProvider)
+            assert resolved_bad.send_email(to_email="a@b.com", subject="s", text_body="b").error_code == "unconfigured_sender"
+
+        missing_key_settings = SimpleNamespace(**{**good_settings.__dict__, "brevo_api_key": None})
+        with patch.object(es, "get_settings", return_value=missing_key_settings):
+            assert isinstance(es.get_email_provider(), MisconfiguredEmailProvider)
+    finally:
+        set_email_provider_override(get_mock_email_provider())
+
+    # 4. End-to-end student signup -> Brevo failure rollback (503) & Brevo success -> OTP verify -> profile -> login
+    inst = _seed_institution(isolated_test_db, name="Brevo Campus", code="BRVO-01")
+    client = TestClient(app)
+    auth_rate_limiter.reset()
+    set_email_provider_override(provider)
+    try:
+        # 4a. Failed Brevo send rolls back atomically with HTTP 503
+        caplog.clear()
+        with caplog.at_level("INFO", logger="placementpilot.auth"), patch(
+            "app.services.email_service.httpx.post",
+            return_value=_mock_err(400, {"code": "invalid_parameter", "message": "Sender not verified"}),
+        ):
+            r_fail = client.post(
+                "/api/auth/register/student",
+                json={
+                    "full_name": "Brevo Fail Student",
+                    "email": "fail.brevo@brvo.edu",
+                    "password": "Strong#Password1",
+                    "confirm_password": "Strong#Password1",
+                    "institution_code": inst.institution_code,
+                },
+            )
+        assert r_fail.status_code == 503
+        assert "code=unverified_sender" in caplog.text
+        isolated_test_db.expire_all()
+        assert isolated_test_db.query(UserRecord).filter_by(email="fail.brevo@brvo.edu").first() is None
+
+        # 4b. Successful Brevo send delivers OTP, allows verify + profile + login, never returns OTP in API
+        captured_payloads = []
+
+        def _capture_post(url, headers=None, json=None, timeout=None):
+            captured_payloads.append(json)
+            return ok_resp
+
+        with patch("app.services.email_service.httpx.post", side_effect=_capture_post):
+            r_reg = client.post(
+                "/api/auth/register/student",
+                json={
+                    "full_name": "Brevo Ok Student",
+                    "email": "ok.brevo@brvo.edu",
+                    "password": "Strong#Password1",
+                    "confirm_password": "Strong#Password1",
+                    "institution_code": inst.institution_code,
+                },
+            )
+        assert r_reg.status_code == 201
+        assert len(captured_payloads) == 1
+        m_otp = re.search(r"\b(\d{6})\b", captured_payloads[0]["textContent"])
+        assert m_otp is not None
+        delivered_otp = m_otp.group(1)
+        assert delivered_otp not in r_reg.text
+
+        # Unverified student still cannot log in before OTP verification
+        assert (
+            client.post(
+                "/api/auth/login",
+                json={"email": "ok.brevo@brvo.edu", "password": "Strong#Password1"},
+            ).status_code
+            == 403
+        )
+
+        # Verify OTP -> complete profile -> login succeeds
+        r_ver = client.post(
+            "/api/auth/email/verify-otp",
+            json={"email": "ok.brevo@brvo.edu", "otp": delivered_otp},
+        )
+        assert r_ver.status_code == 200
+        onboard_tok = r_ver.json()["onboarding_token"]
+
+        r_prof = client.post(
+            "/api/auth/complete-profile",
+            headers=_auth_header(onboard_tok),
+            json={
+                "full_name": "Brevo Ok Student",
+                "degree": "B.Tech",
+                "branch": "CSE",
+                "graduation_year": 2027,
+                "cgpa": 8.6,
+                "active_backlogs": 0,
+            },
+        )
+        assert r_prof.status_code == 200
+
+        r_login = client.post(
+            "/api/auth/login",
+            json={"email": "ok.brevo@brvo.edu", "password": "Strong#Password1"},
+        )
+        assert r_login.status_code == 200
+        assert r_login.json()["membership"]["role"] == "STUDENT"
+    finally:
+        set_email_provider_override(get_mock_email_provider())

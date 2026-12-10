@@ -92,7 +92,7 @@ def test_vercel_json_syntax_and_rewrite_precedence() -> None:
     assert health_idx < spa_idx
     assert spa_idx == len(rewrites) - 1
 
-    expected_origin = "https://placementpilot-1-oyxz.onrender.com"
+    expected_origin = "https://placementpilot-koz9.onrender.com"
     assert rewrites[api_idx]["destination"] == f"{expected_origin}/api/:path*"
     assert rewrites[health_idx]["destination"] == f"{expected_origin}/health"
     assert rewrites[spa_idx]["destination"] == "/index.html"

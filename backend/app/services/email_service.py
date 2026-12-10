@@ -1,9 +1,9 @@
-"""Provider-agnostic transactional email service for PlacementPilot (Resend, SMTP, and Mock).
+"""Provider-agnostic transactional email service for PlacementPilot (Brevo, Resend, SMTP, and Mock).
 
 Security & honesty guarantees:
 - Never logs OTP codes, reset tokens, API keys, or SMTP passwords.
 - Never claims a real email was delivered when running with MockEmailProvider.
-- Allows swapping Resend, Amazon SES (via SMTP), Postmark (via SMTP), or a test
+- Allows swapping Brevo, Resend, Amazon SES (via SMTP), Postmark (via SMTP), or a test
   provider without modifying authentication business logic.
 """
 
@@ -12,7 +12,8 @@ import smtplib
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from email.message import EmailMessage
-from typing import Dict, List, Optional
+from email.utils import parseaddr
+from typing import Dict, List, Optional, Tuple
 
 import httpx
 
@@ -30,6 +31,92 @@ class EmailDeliveryResult:
     delivery_mode: str  # "live" | "mock"
     message_id: Optional[str] = None
     error: Optional[str] = None
+    error_code: Optional[str] = None
+
+
+def _strip_wrapping_quotes(value: str) -> str:
+    """Trim whitespace and accidental single/double quotes copied into env vars."""
+    cleaned = (value or "").strip()
+    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ("'", '"'):
+        cleaned = cleaned[1:-1].strip()
+    return cleaned
+
+
+def _extract_sender_domain(from_email: str) -> str:
+    """Extract only the domain portion of a sender header (never logs local-part/PII)."""
+    candidate = (from_email or "").strip()
+    if "<" in candidate and ">" in candidate:
+        candidate = candidate.split("<", 1)[1].split(">", 1)[0].strip()
+    if "@" in candidate:
+        return candidate.rsplit("@", 1)[1].lower()[:100] or "unknown"
+    return "unknown"
+
+
+def _classify_resend_error(
+    status_code: int,
+    error_name: str,
+    error_message: str,
+    *,
+    is_json: bool,
+) -> str:
+    """Map Resend HTTP error responses to safe, PII-free diagnostic categories."""
+    name_l = (error_name or "").strip().lower()
+    msg_l = (error_message or "").strip().lower()
+
+    if status_code == 403 and not is_json:
+        return "waf_blocked"
+    if status_code == 401 or name_l in ("invalid_api_key", "missing_api_key"):
+        return "invalid_api_key"
+    if status_code == 429 or name_l == "rate_limit_exceeded":
+        return "rate_limited"
+    if "testing emails to your own email address" in msg_l or (
+        "own email address" in msg_l and "verify a domain" in msg_l
+    ):
+        return "sandbox_recipient_restricted"
+    if "domain is not verified" in msg_l or "verify a domain" in msg_l:
+        return "domain_not_verified"
+    if name_l == "restricted_api_key" or "restricted" in msg_l or "permission" in msg_l:
+        return "restricted_api_key"
+    if name_l == "validation_error":
+        return "validation_error"
+    return f"http_{status_code}"
+
+
+def _parse_sender_name_and_email(from_email: str, default_name: str = "PlacementPilot") -> Tuple[str, str]:
+    """Parse 'Display Name <addr@domain>' or plain 'addr@domain' into (name, email)."""
+    cleaned = _strip_wrapping_quotes(from_email)
+    display_name, addr = parseaddr(cleaned)
+    final_email = (addr or cleaned).strip()
+    final_name = display_name.strip() or default_name
+    return final_name, final_email
+
+
+def _classify_brevo_error(
+    status_code: int,
+    error_code: str,
+    error_message: str,
+    *,
+    is_json: bool,
+) -> str:
+    """Map Brevo HTTP error responses to safe, PII-free diagnostic categories."""
+    code_l = (error_code or "").strip().lower()
+    msg_l = (error_message or "").strip().lower()
+
+    if status_code == 401 or code_l == "unauthorized":
+        return "invalid_api_key"
+    if status_code == 402 or code_l == "not_enough_credits" or "credit" in msg_l:
+        return "quota_exceeded"
+    if status_code == 429 or code_l == "too_many_requests":
+        return "rate_limited"
+    if status_code == 403 and not is_json:
+        return "waf_blocked"
+    if status_code == 403 or code_l == "permission_denied":
+        return "permission_denied"
+    if "sender" in msg_l and ("valid" in msg_l or "verif" in msg_l or "not found" in msg_l or "domain" in msg_l):
+        return "unverified_sender"
+    if status_code == 400 or code_l in ("invalid_parameter", "missing_parameter"):
+        return "validation_error"
+    return f"http_{status_code}"
 
 
 class BaseEmailProvider(ABC):
@@ -49,14 +136,119 @@ class BaseEmailProvider(ABC):
         """Send an email and return a structured delivery result."""
 
 
+class BrevoEmailProvider(BaseEmailProvider):
+    """Transactional email delivery via Brevo REST API v3 (https://api.brevo.com/v3/smtp/email)."""
+
+    provider_name = "brevo"
+
+    def __init__(self, *, api_key: str, from_email: str, timeout_seconds: float = 10.0) -> None:
+        self._api_key = _strip_wrapping_quotes(api_key)
+        self._sender_name, self._sender_email = _parse_sender_name_and_email(from_email)
+        self._timeout = timeout_seconds
+
+    def send_email(
+        self,
+        *,
+        to_email: str,
+        subject: str,
+        text_body: str,
+        html_body: Optional[str] = None,
+    ) -> EmailDeliveryResult:
+        payload: Dict[str, object] = {
+            "sender": {
+                "name": self._sender_name,
+                "email": self._sender_email,
+            },
+            "to": [{"email": to_email}],
+            "subject": subject,
+            "textContent": text_body,
+        }
+        if html_body:
+            payload["htmlContent"] = html_body
+        from_domain = _extract_sender_domain(self._sender_email)
+        try:
+            resp = httpx.post(
+                "https://api.brevo.com/v3/smtp/email",
+                headers={
+                    "api-key": self._api_key,
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                    "User-Agent": "PlacementPilot/0.1.0",
+                },
+                json=payload,
+                timeout=self._timeout,
+            )
+            if 200 <= resp.status_code < 300:
+                data = resp.json() if resp.content else {}
+                logger.info(
+                    "email_sent provider=brevo status=%s from_domain=%s",
+                    resp.status_code,
+                    from_domain,
+                )
+                return EmailDeliveryResult(
+                    provider="brevo",
+                    sent_remotely=True,
+                    delivery_mode="live",
+                    message_id=(
+                        str(data.get("messageId"))
+                        if isinstance(data, dict) and data.get("messageId")
+                        else None
+                    ),
+                )
+            is_json = False
+            brevo_code = "unknown"
+            brevo_message = ""
+            try:
+                err_data = resp.json() if resp.content else {}
+                if isinstance(err_data, dict):
+                    is_json = True
+                    brevo_code = str(err_data.get("code") or "unknown")[:64]
+                    brevo_message = str(err_data.get("message") or "")
+            except ValueError:
+                is_json = False
+            error_code = _classify_brevo_error(
+                resp.status_code,
+                brevo_code,
+                brevo_message,
+                is_json=is_json,
+            )
+            # Never log raw brevo_message, api_key, OTPs, or recipient emails
+            logger.warning(
+                "email_failed provider=brevo status=%s error_code=%s brevo_error_code=%s from_domain=%s",
+                resp.status_code,
+                error_code,
+                brevo_code,
+                from_domain,
+            )
+            return EmailDeliveryResult(
+                provider="brevo",
+                sent_remotely=False,
+                delivery_mode="live",
+                error=f"Email provider returned HTTP {resp.status_code}.",
+                error_code=error_code,
+            )
+        except httpx.HTTPError:
+            logger.warning(
+                "email_failed provider=brevo error_code=network_error from_domain=%s",
+                from_domain,
+            )
+            return EmailDeliveryResult(
+                provider="brevo",
+                sent_remotely=False,
+                delivery_mode="live",
+                error="Could not reach transactional email provider.",
+                error_code="network_error",
+            )
+
+
 class ResendEmailProvider(BaseEmailProvider):
     """Transactional email delivery via Resend REST API (https://api.resend.com/emails)."""
 
     provider_name = "resend"
 
     def __init__(self, *, api_key: str, from_email: str, timeout_seconds: float = 10.0) -> None:
-        self._api_key = api_key
-        self._from_email = from_email
+        self._api_key = _strip_wrapping_quotes(api_key)
+        self._from_email = _strip_wrapping_quotes(from_email)
         self._timeout = timeout_seconds
 
     def send_email(
@@ -75,39 +267,75 @@ class ResendEmailProvider(BaseEmailProvider):
         }
         if html_body:
             payload["html"] = html_body
+        from_domain = _extract_sender_domain(self._from_email)
         try:
             resp = httpx.post(
                 "https://api.resend.com/emails",
                 headers={
                     "Authorization": f"Bearer {self._api_key}",
                     "Content-Type": "application/json",
+                    "Accept": "application/json",
+                    "User-Agent": "PlacementPilot/0.1.0",
                 },
                 json=payload,
                 timeout=self._timeout,
             )
             if 200 <= resp.status_code < 300:
                 data = resp.json() if resp.content else {}
-                logger.info("email_sent provider=resend status=%s", resp.status_code)
+                logger.info(
+                    "email_sent provider=resend status=%s from_domain=%s",
+                    resp.status_code,
+                    from_domain,
+                )
                 return EmailDeliveryResult(
                     provider="resend",
                     sent_remotely=True,
                     delivery_mode="live",
                     message_id=str(data.get("id")) if isinstance(data, dict) and data.get("id") else None,
                 )
-            logger.warning("email_failed provider=resend status=%s", resp.status_code)
+            is_json = False
+            error_name = "unknown"
+            error_message = ""
+            try:
+                err_data = resp.json() if resp.content else {}
+                if isinstance(err_data, dict):
+                    is_json = True
+                    error_name = str(err_data.get("name") or "unknown")[:64]
+                    error_message = str(err_data.get("message") or "")
+            except ValueError:
+                is_json = False
+            error_code = _classify_resend_error(
+                resp.status_code,
+                error_name,
+                error_message,
+                is_json=is_json,
+            )
+            # Never log raw error_message (may include owner email), api_key, OTPs, or recipient emails
+            logger.warning(
+                "email_failed provider=resend status=%s error_code=%s resend_error_name=%s from_domain=%s",
+                resp.status_code,
+                error_code,
+                error_name,
+                from_domain,
+            )
             return EmailDeliveryResult(
                 provider="resend",
                 sent_remotely=False,
                 delivery_mode="live",
                 error=f"Email provider returned HTTP {resp.status_code}.",
+                error_code=error_code,
             )
         except httpx.HTTPError:
-            logger.warning("email_failed provider=resend reason=network_error")
+            logger.warning(
+                "email_failed provider=resend error_code=network_error from_domain=%s",
+                from_domain,
+            )
             return EmailDeliveryResult(
                 provider="resend",
                 sent_remotely=False,
                 delivery_mode="live",
                 error="Could not reach transactional email provider.",
+                error_code="network_error",
             )
 
 
@@ -218,9 +446,10 @@ class MisconfiguredEmailProvider(BaseEmailProvider):
     Never silently falls back to MockEmailProvider.
     """
 
-    def __init__(self, provider_name: str, reason: str) -> None:
+    def __init__(self, provider_name: str, reason: str, error_code: str = "misconfigured") -> None:
         self.provider_name = provider_name
         self._reason = reason
+        self._error_code = error_code
 
     def send_email(
         self,
@@ -230,12 +459,17 @@ class MisconfiguredEmailProvider(BaseEmailProvider):
         text_body: str,
         html_body: Optional[str] = None,
     ) -> EmailDeliveryResult:
-        logger.warning("email_failed provider=%s reason=misconfigured", self.provider_name)
+        logger.warning(
+            "email_failed provider=%s error_code=%s",
+            self.provider_name,
+            self._error_code,
+        )
         return EmailDeliveryResult(
             provider=self.provider_name,
             sent_remotely=False,
             delivery_mode="live",
             error=self._reason,
+            error_code=self._error_code,
         )
 
 
@@ -307,6 +541,11 @@ def get_email_provider() -> BaseEmailProvider:
 
     settings = get_settings()
     mode = (settings.email_provider or "auto").strip().lower()
+    brevo_key = (
+        settings.brevo_api_key.get_secret_value().strip()
+        if settings.brevo_api_key is not None
+        else ""
+    )
     resend_key = (
         settings.resend_api_key.get_secret_value().strip()
         if settings.resend_api_key is not None
@@ -333,12 +572,32 @@ def get_email_provider() -> BaseEmailProvider:
             use_tls=settings.smtp_use_tls,
         )
 
+    if mode == "brevo":
+        if not brevo_key:
+            return MisconfiguredEmailProvider("brevo", "Brevo email delivery is not configured.")
+        cleaned_from = _strip_wrapping_quotes(settings.email_from)
+        _, sender_addr = _parse_sender_name_and_email(cleaned_from)
+        if not sender_addr or sender_addr.lower() == "no-reply@placementpilot.local":
+            return MisconfiguredEmailProvider(
+                "brevo",
+                "EMAIL_FROM must be set to a verified Brevo sender address.",
+                error_code="unconfigured_sender",
+            )
+        return BrevoEmailProvider(api_key=brevo_key, from_email=cleaned_from)
+
     if mode == "resend":
         if not resend_key:
             return MisconfiguredEmailProvider("resend", "Resend email delivery is not configured.")
-        return ResendEmailProvider(api_key=resend_key, from_email=settings.email_from)
+        cleaned_from = _strip_wrapping_quotes(settings.email_from)
+        if not cleaned_from or cleaned_from.lower() == "no-reply@placementpilot.local":
+            return MisconfiguredEmailProvider(
+                "resend",
+                "EMAIL_FROM must be set to a verified Resend sender address.",
+                error_code="unconfigured_sender",
+            )
+        return ResendEmailProvider(api_key=resend_key, from_email=cleaned_from)
 
-    # Auto mode: prefer configured live provider (SMTP or Resend)
+    # Auto mode: prefer configured live provider (SMTP, Brevo, or Resend)
     if settings.smtp_host and settings.smtp_host.strip():
         return SMTPEmailProvider(
             host=settings.smtp_host,
@@ -348,6 +607,8 @@ def get_email_provider() -> BaseEmailProvider:
             password=smtp_pass,
             use_tls=settings.smtp_use_tls,
         )
+    if brevo_key:
+        return BrevoEmailProvider(api_key=brevo_key, from_email=settings.email_from)
     if resend_key:
         return ResendEmailProvider(api_key=resend_key, from_email=settings.email_from)
 

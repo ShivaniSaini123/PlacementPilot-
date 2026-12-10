@@ -515,7 +515,7 @@ def register_student(
             "student_registration_email_failed",
             outcome="error",
             institution_id=institution.id,
-            detail=f"provider={delivery.provider}",
+            detail=f"provider={delivery.provider} code={delivery.error_code or 'delivery_failed'}",
         )
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -801,7 +801,7 @@ def resend_email_otp(
             "email_otp_resend_failed",
             outcome="error",
             user_id=user.id,
-            detail=f"provider={delivery.provider}",
+            detail=f"provider={delivery.provider} code={delivery.error_code or 'delivery_failed'}",
         )
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -1854,7 +1854,7 @@ def forgot_password(
             "password_forgot_delivery_failed",
             outcome="error",
             user_id=user.id,
-            detail=f"provider={delivery.provider}",
+            detail=f"provider={delivery.provider} code={delivery.error_code or 'delivery_failed'}",
         )
         # Preserve anti-enumeration: return identical generic response without leaving
         # an unusable active OTP committed in PostgreSQL.
