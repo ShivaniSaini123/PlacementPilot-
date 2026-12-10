@@ -73,7 +73,10 @@ def test_vercel_json_syntax_and_rewrite_precedence() -> None:
     """frontend/vercel.json must be valid JSON with /api and /health rewrites before SPA fallback."""
     vercel_path = Path(__file__).resolve().parents[2] / "frontend" / "vercel.json"
     assert vercel_path.is_file()
-    data = json.loads(vercel_path.read_text(encoding="utf-8"))
+    raw_text = vercel_path.read_text(encoding="utf-8")
+    assert "REPLACE_WITH_YOUR_BACKEND_URL" not in raw_text
+
+    data = json.loads(raw_text)
     rewrites = data.get("rewrites")
     assert isinstance(rewrites, list) and len(rewrites) >= 3
 
@@ -87,6 +90,9 @@ def test_vercel_json_syntax_and_rewrite_precedence() -> None:
     spa_idx = sources.index("/(.*)")
     assert api_idx < spa_idx
     assert health_idx < spa_idx
+    assert spa_idx == len(rewrites) - 1
+
+    expected_origin = "https://placementpilot-1-oyxz.onrender.com"
+    assert rewrites[api_idx]["destination"] == f"{expected_origin}/api/:path*"
+    assert rewrites[health_idx]["destination"] == f"{expected_origin}/health"
     assert rewrites[spa_idx]["destination"] == "/index.html"
-    assert "REPLACE_WITH_YOUR_BACKEND_URL" in rewrites[api_idx]["destination"]
-    assert "REPLACE_WITH_YOUR_BACKEND_URL" in rewrites[health_idx]["destination"]
