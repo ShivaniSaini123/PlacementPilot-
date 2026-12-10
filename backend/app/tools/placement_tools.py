@@ -1,32 +1,30 @@
 """Deterministic demonstration tools for PlacementPilot Phase 2."""
 
-from typing import Dict, List
+from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
 
 from app.agents.exceptions import ToolExecutionError
 from app.tools.base import BaseTool, ToolInput, ToolResult
+from app.tools.database_tools import (
+    FilterRecentJobsTool,
+    GetPlacementStatusTool,
+    ListApplicationsTool,
+    ListSavedOpportunitiesTool,
+    RemoveSavedOpportunityTool,
+    SaveOpportunityTool,
+    SearchHistoryTool,
+    UpsertApplicationTool,
+)
+from app.tools.eligibility_engine import (
+    BRANCH_ALIASES,
+    evaluate_branch_rule,
+    normalize_branch_name,
+    normalize_degree_name,
+)
+from app.tools.job_search_tool import JoobleJobSearchTool
 from app.tools.registry import ToolRegistry
-
-# Deterministic alias table mapping common branch abbreviations/variants to
-# canonical lowercase branch names.
-BRANCH_ALIASES: Dict[str, str] = {
-    "ee": "electrical engineering",
-    "ece": "electronics and communication",
-    "electronics and communication engineering": "electronics and communication",
-    "cse": "computer science",
-    "cs": "computer science",
-    "computer science and engineering": "computer science",
-    "it": "information technology",
-    "me": "mechanical engineering",
-    "ce": "civil engineering",
-}
-
-
-def normalize_branch_name(branch: str) -> str:
-    """Normalize whitespace and case, then resolve known branch aliases."""
-    normalized = " ".join(branch.strip().lower().split())
-    return BRANCH_ALIASES.get(normalized, normalized)
 
 
 class EligibilityCriteria(BaseModel):
@@ -128,8 +126,16 @@ class CheckEligibilityInput(ToolInput):
     required_min_cgpa: float = Field(..., ge=0.0, le=10.0)
     student_branch: str = Field(..., min_length=1)
     eligible_branches: List[str] = Field(..., min_length=1)
+    excluded_branches: Optional[List[str]] = Field(default=None)
+    all_engineering_branches: bool = Field(default=False)
+    circuital_only: bool = Field(default=False)
     active_backlogs: int = Field(..., ge=0)
     max_allowed_backlogs: int = Field(default=0, ge=0)
+    student_degree: Optional[str] = Field(default=None, max_length=80)
+    eligible_degrees: Optional[List[str]] = Field(default=None)
+    student_graduation_year: Optional[int] = Field(default=None, ge=2020, le=2035)
+    eligible_graduation_years: Optional[List[int]] = Field(default=None)
+    criteria_source: Optional[str] = Field(default=None, max_length=255)
 
 
 class ConditionCheck(BaseModel):
@@ -145,9 +151,15 @@ class ConditionCheck(BaseModel):
 class EligibilityDecision(BaseModel):
     """Structured deterministic output of the check_eligibility tool."""
 
-    eligible: bool
+    eligible: Optional[bool] = None
+    verdict: str = Field(
+        default="not_eligible",
+        description="One of: 'eligible', 'not_eligible', or 'unknown'.",
+    )
     rejection_reasons: List[str] = Field(default_factory=list)
+    missing_information: List[str] = Field(default_factory=list)
     checked_conditions: List[ConditionCheck] = Field(default_factory=list)
+    criteria_source: Optional[str] = None
     summary: str
 
 
@@ -188,27 +200,22 @@ class CheckEligibilityTool(BaseTool):
         if not cgpa_passed:
             rejection_reasons.append(cgpa_explanation)
 
-        # Rule 2: Eligible academic branch (normalized case, whitespace, and aliases)
+        # Rule 2: Eligible academic branch (normalized aliases, circuital/all-engineering, exclusions)
         cleaned_student_branch = " ".join(arguments.student_branch.strip().split())
-        normalized_student_branch = normalize_branch_name(cleaned_student_branch)
-        normalized_eligible_branches = {
-            normalize_branch_name(branch) for branch in arguments.eligible_branches
-        }
-        branch_passed = normalized_student_branch in normalized_eligible_branches
-        eligible_branches_text = ", ".join(arguments.eligible_branches)
-        branch_explanation = (
-            f"Student branch '{cleaned_student_branch}' is included in "
-            f"the eligible branches ({eligible_branches_text})."
-            if branch_passed
-            else f"Student branch '{cleaned_student_branch}' is not in "
-            f"the eligible branches ({eligible_branches_text})."
+        branch_passed_opt, branch_required_display, branch_explanation = evaluate_branch_rule(
+            cleaned_student_branch,
+            eligible_branches=arguments.eligible_branches,
+            excluded_branches=arguments.excluded_branches,
+            all_engineering_branches=arguments.all_engineering_branches,
+            circuital_only=arguments.circuital_only,
         )
+        branch_passed = bool(branch_passed_opt)
         checked_conditions.append(
             ConditionCheck(
                 rule="eligible_branch",
                 passed=branch_passed,
                 student_value=cleaned_student_branch,
-                required_value=eligible_branches_text,
+                required_value=branch_required_display,
                 explanation=branch_explanation,
             )
         )
@@ -236,17 +243,91 @@ class CheckEligibilityTool(BaseTool):
         if not backlogs_passed:
             rejection_reasons.append(backlogs_explanation)
 
-        is_eligible = len(rejection_reasons) == 0
-        summary = (
-            "Student is eligible: all checked placement criteria passed."
-            if is_eligible
-            else f"Student is not eligible: {len(rejection_reasons)} criterion/criteria failed."
-        )
+        # Rule 4 (optional): Degree requirement when specified by opportunity criteria
+        missing_information: List[str] = []
+        if arguments.eligible_degrees:
+            required_degrees_text = ", ".join(arguments.eligible_degrees)
+            if not arguments.student_degree or not arguments.student_degree.strip():
+                missing_information.append(
+                    f"Student degree is not provided (required: {required_degrees_text})."
+                )
+            else:
+                cleaned_degree = " ".join(arguments.student_degree.strip().split())
+                normalized_degrees = {
+                    " ".join(d.strip().lower().split()) for d in arguments.eligible_degrees
+                }
+                degree_passed = cleaned_degree.lower() in normalized_degrees
+                degree_explanation = (
+                    f"Student degree '{cleaned_degree}' is included in eligible degrees ({required_degrees_text})."
+                    if degree_passed
+                    else f"Student degree '{cleaned_degree}' is not in eligible degrees ({required_degrees_text})."
+                )
+                checked_conditions.append(
+                    ConditionCheck(
+                        rule="eligible_degree",
+                        passed=degree_passed,
+                        student_value=cleaned_degree,
+                        required_value=required_degrees_text,
+                        explanation=degree_explanation,
+                    )
+                )
+                if not degree_passed:
+                    rejection_reasons.append(degree_explanation)
+
+        # Rule 5 (optional): Graduation year requirement when specified by criteria
+        if arguments.eligible_graduation_years:
+            years_text = ", ".join(str(y) for y in arguments.eligible_graduation_years)
+            if arguments.student_graduation_year is None:
+                missing_information.append(
+                    f"Student graduation year is not provided (required: {years_text})."
+                )
+            else:
+                year_passed = (
+                    arguments.student_graduation_year
+                    in arguments.eligible_graduation_years
+                )
+                year_explanation = (
+                    f"Student graduation year ({arguments.student_graduation_year}) matches eligible batch ({years_text})."
+                    if year_passed
+                    else f"Student graduation year ({arguments.student_graduation_year}) is not in eligible batch ({years_text})."
+                )
+                checked_conditions.append(
+                    ConditionCheck(
+                        rule="graduation_year",
+                        passed=year_passed,
+                        student_value=str(arguments.student_graduation_year),
+                        required_value=years_text,
+                        explanation=year_explanation,
+                    )
+                )
+                if not year_passed:
+                    rejection_reasons.append(year_explanation)
+
+        if rejection_reasons:
+            is_eligible: Optional[bool] = False
+            verdict = "not_eligible"
+            summary = (
+                f"Student is not eligible: {len(rejection_reasons)} criterion/criteria failed."
+            )
+        elif missing_information:
+            is_eligible = None
+            verdict = "unknown"
+            summary = (
+                "Eligibility cannot be fully verified: missing required student "
+                "information for one or more criteria."
+            )
+        else:
+            is_eligible = True
+            verdict = "eligible"
+            summary = "Student is eligible: all checked placement criteria passed."
 
         decision = EligibilityDecision(
             eligible=is_eligible,
+            verdict=verdict,
             rejection_reasons=rejection_reasons,
+            missing_information=missing_information,
             checked_conditions=checked_conditions,
+            criteria_source=arguments.criteria_source,
             summary=summary,
         )
 
@@ -257,9 +338,50 @@ class CheckEligibilityTool(BaseTool):
         )
 
 
-def create_default_tool_registry() -> ToolRegistry:
-    """Create a ToolRegistry populated with the default Phase 2 demonstration tools."""
+def create_default_tool_registry(
+    jooble_api_key: Optional[str] = None,
+    *,
+    jooble_base_url: str = "https://in.jooble.org/api",
+    db: Optional[Session] = None,
+    user_id: Optional[int] = None,
+    institution_id: Optional[int] = None,
+    recent_jobs: Optional[List[Dict[str, Any]]] = None,
+    recent_jobs_retrieved_at: Optional[str] = None,
+    include_filter_tool: bool = False,
+) -> ToolRegistry:
+    """Create the tool registry with optional live job search and tenant-scoped PostgreSQL tools."""
     registry = ToolRegistry()
+
+    # Core deterministic tools (always preserved).
     registry.register(GetPlacementOverviewTool())
     registry.register(CheckEligibilityTool())
+
+    # Register live job search only when a valid API key is provided.
+    if jooble_api_key and jooble_api_key.strip():
+        registry.register(
+            JoobleJobSearchTool(
+                api_key=jooble_api_key,
+                base_url=jooble_base_url,
+            )
+        )
+
+    # Register deterministic job filtering tool when enabled or recent jobs exist.
+    if include_filter_tool or recent_jobs is not None:
+        registry.register(
+            FilterRecentJobsTool(
+                recent_jobs=recent_jobs,
+                retrieved_at=recent_jobs_retrieved_at,
+            )
+        )
+
+    # Register tenant-scoped PostgreSQL-backed tracking tools when a DB session is supplied.
+    if db is not None:
+        registry.register(GetPlacementStatusTool(db=db, user_id=user_id, institution_id=institution_id))
+        registry.register(ListSavedOpportunitiesTool(db=db, user_id=user_id, institution_id=institution_id))
+        registry.register(SaveOpportunityTool(db=db, user_id=user_id, institution_id=institution_id))
+        registry.register(RemoveSavedOpportunityTool(db=db, user_id=user_id, institution_id=institution_id))
+        registry.register(SearchHistoryTool(db=db, user_id=user_id, institution_id=institution_id))
+        registry.register(ListApplicationsTool(db=db, user_id=user_id, institution_id=institution_id))
+        registry.register(UpsertApplicationTool(db=db, user_id=user_id, institution_id=institution_id))
+
     return registry

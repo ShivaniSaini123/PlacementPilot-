@@ -1,6 +1,7 @@
 """Main PlacementPilot custom agent execution loop."""
 
-from typing import List, Optional
+import time
+from typing import Any, Dict, List, Optional, Sequence
 
 from app.agents.decision_protocol import LLMDecisionParser
 from app.agents.evaluator import StepEvaluator
@@ -13,7 +14,9 @@ from app.agents.state import (
     AgentState,
     AgentStatus,
     EvaluationDecision,
+    RunObservability,
     StudentProfile,
+    classify_user_intent,
     validate_max_iterations,
 )
 from app.models.llm_base import BaseLLMClient
@@ -58,6 +61,8 @@ class PlacementPilotAgent:
         goal: str,
         student_profile: Optional[StudentProfile] = None,
         max_iterations: Optional[int] = None,
+        conversation_history: Optional[Sequence[Dict[str, Any]]] = None,
+        prior_context: Optional[Dict[str, Any]] = None,
     ) -> AgentState:
         """Run the agent lifecycle (LLM-driven when configured, otherwise deterministic)."""
         effective_max_iterations = validate_max_iterations(
@@ -78,13 +83,23 @@ class PlacementPilotAgent:
                 goal=goal,
                 student_profile=student_profile,
                 max_iterations=effective_max_iterations,
+                conversation_history=conversation_history,
+                prior_context=prior_context,
             )
 
+        run_started = time.perf_counter()
         state = AgentState(
             goal=goal,
             student_profile=student_profile,
             max_iterations=effective_max_iterations,
             status=AgentStatus.PLANNING,
+            observability=RunObservability(
+                provider="deterministic",
+                model="deterministic-planner",
+                execution_mode="deterministic",
+                user_intent=classify_user_intent(goal),
+                deterministic_fallback_used=True,
+            ),
         )
 
         # Stage 1: Planning
@@ -151,6 +166,8 @@ class PlacementPilotAgent:
                     break
 
             assert step is not None
+            if step.tool_name not in state.observability.selected_tools:
+                state.observability.selected_tools.append(step.tool_name)
             trace_entry, observation = self.executor.execute_step(step)
             state.execution_trace.append(trace_entry)
             state.observations.append(observation)
@@ -186,6 +203,11 @@ class PlacementPilotAgent:
             elif evaluation.decision == EvaluationDecision.CONTINUE:
                 continue
 
+        state.observability.total_duration_ms = round(
+            (time.perf_counter() - run_started) * 1000.0, 2
+        )
+        if state.status == AgentStatus.FAILED and state.error_code:
+            state.observability.error_classification = state.error_code.lower()
         return state
 
     @staticmethod

@@ -21,13 +21,39 @@ class LLMAuthenticationError(LLMError):
 class LLMRateLimitError(LLMError):
     """Raised when the LLM provider rejects a request due to rate or quota limits."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        is_daily_quota: bool = False,
+        retry_after_seconds: Optional[float] = None,
+    ) -> None:
+        super().__init__(message)
+        self.is_daily_quota = is_daily_quota
+        self.retry_after_seconds = retry_after_seconds
+
 
 class LLMConnectionError(LLMError):
     """Raised when connecting to or timing out against the LLM provider fails."""
 
+    def __init__(self, message: str, *, is_timeout: bool = False) -> None:
+        super().__init__(message)
+        self.is_timeout = is_timeout
+
 
 class LLMResponseError(LLMError):
     """Raised when the LLM provider returns an unexpected, empty, or error response."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_category: str = "response_error",
+        status_code: Optional[int] = None,
+    ) -> None:
+        super().__init__(message)
+        self.error_category = error_category
+        self.status_code = status_code
 
 
 class LLMUsage(BaseModel):

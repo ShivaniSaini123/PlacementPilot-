@@ -15,10 +15,15 @@ from app.main import app
 from app.tools.base import BaseTool, ToolResult
 from app.tools.placement_tools import CheckEligibilityTool
 from app.tools.registry import ToolRegistry
+@pytest.fixture(autouse=True)
+def use_deterministic_agent():
+    """Keep API tests independent of external LLM credentials."""
+    app.dependency_overrides[get_agent] = lambda: PlacementPilotAgent()
+    yield
+    app.dependency_overrides.pop(get_agent, None)
+
 
 client = TestClient(app)
-
-
 class _AlwaysFailingInput(BaseModel):
     opportunity_id: str = "demo-swe-2026"
 
@@ -261,7 +266,7 @@ def test_fastapi_agent_run_endpoint_unsupported_goal_returns_400() -> None:
     assert response.status_code == 400
     detail = response.json()["detail"]
     assert detail["error_code"] == "UNSUPPORTED_GOAL"
-    assert "Unsupported goal" in detail["message"]
+    assert detail["message"] == "The requested goal is not supported by this agent."
 
 
 def test_fastapi_agent_run_endpoint_validation_error_returns_422() -> None:
@@ -303,7 +308,7 @@ def test_fastapi_agent_run_endpoint_handles_tool_failure_without_crashing() -> N
             },
         )
     finally:
-        app.dependency_overrides.clear()
+        app.dependency_overrides.pop(get_agent, None)
 
     assert response.status_code == 200
     body = response.json()

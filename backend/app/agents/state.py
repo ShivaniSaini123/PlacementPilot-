@@ -78,6 +78,17 @@ class StudentProfile(BaseModel):
         ge=0,
         description="Count of active academic backlogs.",
     )
+    degree: Optional[str] = Field(
+        default=None,
+        max_length=80,
+        description="Optional academic degree (e.g., B.Tech, M.Tech).",
+    )
+    graduation_year: Optional[int] = Field(
+        default=None,
+        ge=2020,
+        le=2035,
+        description="Optional expected graduation year (e.g., 2027).",
+    )
 
 
 class PlanStep(BaseModel):
@@ -118,8 +129,51 @@ class ExecutionTraceEntry(BaseModel):
     tool_name: Optional[str] = Field(default=None)
     tool_arguments: Dict[str, Any] = Field(default_factory=dict)
     status: StepStatus
+    duration_ms: Optional[float] = Field(default=None, ge=0.0)
     result: Optional[Dict[str, Any]] = None
     error: Optional[str] = None
+
+
+class RunObservability(BaseModel):
+    """Structured non-sensitive execution telemetry for debugging and inspection."""
+
+    conversation_id: Optional[str] = None
+    provider: Optional[str] = None
+    model: Optional[str] = None
+    execution_mode: str = Field(default="deterministic")
+    user_intent: str = Field(default="general")
+    selected_tools: List[str] = Field(default_factory=list)
+    llm_call_count: int = Field(default=0, ge=0)
+    prompt_tokens: int = Field(default=0, ge=0)
+    completion_tokens: int = Field(default=0, ge=0)
+    total_tokens: int = Field(default=0, ge=0)
+    total_duration_ms: Optional[float] = Field(default=None, ge=0.0)
+    error_classification: Optional[str] = None
+    deterministic_fallback_used: bool = False
+
+
+def classify_user_intent(goal: str) -> str:
+    """Deterministically classify a user goal into a concise observability label."""
+    text = (goal or "").strip().lower()
+    if any(k in text for k in ("save ", "bookmark")):
+        return "save_opportunity"
+    if any(k in text for k in ("saved opportunit", "saved job", "saved internship")):
+        return "saved_opportunities"
+    if any(k in text for k in ("application status", "applied to", "my applications", "update application")):
+        return "application_tracking"
+    if any(k in text for k in ("placement status", "placement stats", "placement summary")):
+        return "placement_status"
+    if any(k in text for k in ("compare", "prioritize")):
+        return "compare_opportunities"
+    if any(k in text for k in ("stipend", "salary", "compensation", "lpa")):
+        return "compensation_filter"
+    if any(k in text for k in ("eligib", "cgpa", "backlog", "electrical engineering", "branch")):
+        return "eligibility_check"
+    if any(k in text for k in ("intern", "internship", "job", "hiring", "sde", "full-stack", "fullstack", "backend", "remote")):
+        return "job_discovery"
+    if "overview" in text or "sample" in text:
+        return "sample_overview"
+    return "general_query"
 
 
 class EvaluationResult(BaseModel):
@@ -145,6 +199,7 @@ class AgentState(BaseModel):
     max_iterations: int = Field(default=5, ge=MIN_ITERATIONS, le=MAX_ITERATIONS)
     errors: List[str] = Field(default_factory=list)
     error_code: Optional[str] = None
+    observability: RunObservability = Field(default_factory=RunObservability)
 
     @field_validator("max_iterations", mode="before")
     @classmethod

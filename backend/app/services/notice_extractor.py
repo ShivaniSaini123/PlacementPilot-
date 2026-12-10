@@ -1,0 +1,1308 @@
+"""Safe PDF/text ingestion and evidence-backed placement notice parser.
+
+All extracted fields preserve original source text, 1-based page number,
+paragraph index, confidence score, and verification status without ever
+fabricating missing information. Uploaded document text is treated strictly
+as untrusted passive data.
+"""
+
+import hashlib
+import logging
+import re
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from uuid import uuid4
+
+import fitz  # PyMuPDF
+
+from app.tools.eligibility_engine import BRANCH_ALIASES, normalize_branch_name
+
+logger = logging.getLogger(__name__)
+
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
+ALLOWED_EXTENSIONS = frozenset({".pdf", ".txt"})
+ALLOWED_MIME_TYPES = frozenset(
+    {"application/pdf", "text/plain", "application/octet-stream", ""}
+)
+UPLOADS_DIR = Path(__file__).resolve().parents[2] / "uploads" / "notices"
+
+OCRCallable = Callable[[bytes, int], str]
+
+
+class NoticeProcessingError(Exception):
+    """Sanitized error raised when an uploaded document cannot be safely processed."""
+
+    def __init__(self, code: str, message: str, *, status_code: int = 400) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.status_code = status_code
+
+
+def compute_sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def save_uploaded_bytes(data: bytes, extension: str) -> str:
+    """Persist raw upload bytes under isolated uploads/notices/ using a UUID filename."""
+    safe_ext = extension.lower() if extension.lower() in ALLOWED_EXTENSIONS else ".bin"
+    UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+    storage_key = f"{uuid4().hex}{safe_ext}"
+    target = (UPLOADS_DIR / storage_key).resolve()
+    if UPLOADS_DIR.resolve() not in target.parents:
+        raise NoticeProcessingError("INVALID_STORAGE_PATH", "Invalid upload storage path.", status_code=500)
+    target.write_bytes(data)
+    return storage_key
+
+
+def _split_paragraphs(text: str) -> List[Dict[str, Any]]:
+    """Split page text into clean 1-based paragraph entries."""
+    chunks = [c.strip() for c in re.split(r"\n\s*\n+", text or "") if c.strip()]
+    if len(chunks) <= 1 and "\n" in (text or ""):
+        # Preserve line-delimited email/WhatsApp bullet lines as logical paragraphs
+        lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+        if lines:
+            chunks = lines
+    return [{"index": idx, "text": chunk} for idx, chunk in enumerate(chunks, start=1)]
+
+
+def _try_pymupdf_ocr(page: Any) -> str:
+    """Attempt PyMuPDF built-in Tesseract OCR if installed on host; fail gracefully otherwise."""
+    try:
+        tp = page.get_textpage_ocr(flags=0, full=True)
+        return (page.get_text("text", textpage=tp) or "").strip()
+    except Exception:
+        return ""
+
+
+def extract_pdf_document(
+    file_bytes: bytes,
+    *,
+    filename: Optional[str] = None,
+    mime_type: Optional[str] = None,
+    ocr_fn: Optional[OCRCallable] = None,
+) -> Dict[str, Any]:
+    """Validate and safely parse a multi-page PDF with scanned-page OCR fallback."""
+    if not file_bytes:
+        raise NoticeProcessingError("EMPTY_FILE", "Uploaded PDF file is empty.")
+    if len(file_bytes) > MAX_UPLOAD_BYTES:
+        raise NoticeProcessingError(
+            "FILE_TOO_LARGE",
+            f"Uploaded file exceeds the maximum allowed size of {MAX_UPLOAD_BYTES // (1024 * 1024)} MB.",
+            status_code=413,
+        )
+
+    ext = Path(filename or "notice.pdf").suffix.lower()
+    if ext and ext not in ALLOWED_EXTENSIONS:
+        raise NoticeProcessingError(
+            "UNSUPPORTED_FILE_TYPE",
+            "Only PDF (.pdf) and plain text (.txt) files are supported.",
+            status_code=415,
+        )
+    cleaned_mime = (mime_type or "").split(";")[0].strip().lower()
+    if cleaned_mime and cleaned_mime not in ALLOWED_MIME_TYPES:
+        raise NoticeProcessingError(
+            "UNSUPPORTED_MIME_TYPE",
+            "Unsupported file MIME type. Upload a valid PDF or plain text notice.",
+            status_code=415,
+        )
+
+    if ext == ".txt" or cleaned_mime == "text/plain":
+        try:
+            decoded = file_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            decoded = file_bytes.decode("latin-1", errors="replace")
+        return extract_text_document(decoded, filename=filename)
+
+    if not file_bytes.lstrip().startswith(b"%PDF-"):
+        raise NoticeProcessingError(
+            "CORRUPTED_PDF",
+            "The uploaded file does not appear to be a valid PDF document.",
+        )
+
+    try:
+        doc = fitz.open(stream=file_bytes, filetype="pdf")
+    except Exception:
+        raise NoticeProcessingError(
+            "CORRUPTED_PDF",
+            "Could not parse the uploaded PDF. The file may be corrupted.",
+        ) from None
+
+    try:
+        if doc.is_encrypted:
+            raise NoticeProcessingError(
+                "ENCRYPTED_PDF",
+                "The uploaded PDF is password-protected or encrypted. Please upload an unlocked copy or paste the notice text.",
+            )
+        page_count = doc.page_count
+        if page_count == 0:
+            raise NoticeProcessingError(
+                "EMPTY_PDF",
+                "The uploaded PDF contains zero pages.",
+            )
+
+        pages: List[Dict[str, Any]] = []
+        is_scanned = False
+        ocr_used = False
+        warnings: List[str] = []
+
+        for idx in range(page_count):
+            page = doc.load_page(idx)
+            page_num = idx + 1
+            raw_page_text = (page.get_text("text") or "").strip()
+
+            # Detect scanned page: little/no embedded text but embedded images exist
+            has_images = bool(page.get_images(full=False))
+            if len(raw_page_text) < 25 and has_images:
+                is_scanned = True
+                ocr_text = ""
+                if ocr_fn is not None:
+                    try:
+                        pix = page.get_pixmap(dpi=150)
+                        ocr_text = (ocr_fn(pix.tobytes("png"), page_num) or "").strip()
+                    except Exception:
+                        ocr_text = ""
+                else:
+                    ocr_text = _try_pymupdf_ocr(page)
+
+                if ocr_text:
+                    raw_page_text = ocr_text
+                    ocr_used = True
+                else:
+                    warnings.append(
+                        f"Page {page_num} appears to be a scanned image and OCR is unavailable; review or paste text manually."
+                    )
+
+            pages.append(
+                {
+                    "page": page_num,
+                    "text": raw_page_text,
+                    "paragraphs": _split_paragraphs(raw_page_text),
+                }
+            )
+
+        combined_text = "\n\n".join(p["text"] for p in pages if p["text"]).strip()
+        if not combined_text and not is_scanned:
+            raise NoticeProcessingError(
+                "EMPTY_PDF",
+                "No readable text was found in the uploaded PDF.",
+            )
+
+        return {
+            "source_type": "pdf",
+            "page_count": page_count,
+            "is_scanned": is_scanned,
+            "ocr_used": ocr_used,
+            "pages": pages,
+            "raw_text": combined_text,
+            "warnings": warnings,
+            "sha256_hash": compute_sha256(file_bytes),
+            "file_size_bytes": len(file_bytes),
+        }
+    finally:
+        doc.close()
+
+
+def extract_text_document(
+    text: str,
+    *,
+    source_type: str = "pasted_text",
+    filename: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Normalize pasted text, email, WhatsApp announcement, or JD into page/paragraph structure."""
+    cleaned = (text or "").strip()
+    if len(cleaned) < 10:
+        raise NoticeProcessingError(
+            "EMPTY_TEXT",
+            "Notice text must contain at least 10 characters.",
+        )
+    raw_bytes = cleaned.encode("utf-8")
+    if len(raw_bytes) > MAX_UPLOAD_BYTES:
+        raise NoticeProcessingError(
+            "TEXT_TOO_LARGE",
+            "Pasted notice text exceeds maximum allowed size.",
+            status_code=413,
+        )
+
+    # Support explicit page breaks (\f) if pasted from multi-page sources
+    raw_pages = [p.strip() for p in cleaned.split("\f") if p.strip()] or [cleaned]
+    pages = [
+        {
+            "page": idx,
+            "text": page_text,
+            "paragraphs": _split_paragraphs(page_text),
+        }
+        for idx, page_text in enumerate(raw_pages, start=1)
+    ]
+    return {
+        "source_type": source_type,
+        "page_count": len(pages),
+        "is_scanned": False,
+        "ocr_used": False,
+        "pages": pages,
+        "raw_text": cleaned,
+        "warnings": [],
+        "sha256_hash": compute_sha256(raw_bytes),
+        "file_size_bytes": len(raw_bytes),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Evidence-backed structured notice field extractor
+# ---------------------------------------------------------------------------
+
+
+def _field(
+    value: Any,
+    *,
+    source_text: Optional[str] = None,
+    page: Optional[int] = None,
+    paragraph: Optional[int] = None,
+    confidence: float = 0.0,
+    status: str = "Missing",
+) -> Dict[str, Any]:
+    return {
+        "value": value,
+        "source_text": (source_text[:260] if source_text else None),
+        "page": page,
+        "paragraph": paragraph,
+        "confidence": round(max(0.0, min(1.0, float(confidence))), 2),
+        "status": status,
+    }
+
+
+def _missing_field() -> Dict[str, Any]:
+    return _field(None, confidence=0.0, status="Missing")
+
+
+def _iter_paragraphs(pages: Sequence[Dict[str, Any]]) -> List[Tuple[int, int, str]]:
+    out: List[Tuple[int, int, str]] = []
+    for p in pages:
+        page_num = int(p.get("page") or 1)
+        paras = p.get("paragraphs") or []
+        if paras:
+            for item in paras:
+                txt = str(item.get("text") or "").strip()
+                if txt:
+                    out.append((page_num, int(item.get("index") or 1), txt))
+        else:
+            txt = str(p.get("text") or "").strip()
+            if txt:
+                out.append((page_num, 1, txt))
+    return out
+
+
+_COMPANY_LINE_RE = re.compile(
+    r"(?:^|\b)(?:company(?:\s+name)?|organization|recruiter|hiring\s+company|employer)\s*[:\-–]\s*([^\n,;]{2,100})",
+    re.IGNORECASE,
+)
+_COMPANY_DRIVE_RE = re.compile(
+    r"\b([A-Z][A-Za-z0-9&\.\-\s]{1,45}?)\s+(?:campus\s+(?:placement|recruitment|hiring|drive)|placement\s+drive|hiring\s+drive|recruitment\s+notice)\b"
+)
+_WEBSITE_RE = re.compile(r"\b(https?://(?:www\.)?[a-zA-Z0-9\-\.]+\.[a-zA-Z]{2,}(?:/[^\s\)\],]*)?)\b", re.IGNORECASE)
+_ROLE_LINE_RE = re.compile(
+    r"(?:^|\b)(?:role|position|job\s+title|designation|profile|opening)\s*[:\-–]\s*([^\n]{2,120})",
+    re.IGNORECASE,
+)
+_LOCATION_LINE_RE = re.compile(
+    r"(?:^|\b)(?:work\s+location|job\s+location|location|posting\s+location)\s*[:\-–]\s*([^\n]{2,100})",
+    re.IGNORECASE,
+)
+_CGPA_PATTERNS = (
+    re.compile(
+        r"(?:min(?:imum)?\s+)?(?:cgpa|cpi|gpa)\s*(?:cutoff|criteria|requirement|required|of|>=|>|:|-|–)?\s*(?:at\s+least\s+)?(\d(?:\.\d{1,2})?)(?:\s*/\s*10)?",
+        re.IGNORECASE,
+    ),
+    re.compile(r"(\d(?:\.\d{1,2})?)\s*(?:\+|and\s+above|or\s+above)\s*(?:cgpa|cpi|gpa)", re.IGNORECASE),
+)
+_GRAD_YEAR_LINE_RE = re.compile(
+    r"(?:batch|graduation\s+year|passing\s+out|graduating|class\s+of|eligible\s+batch|year\s+of\s+passing)\s*[:\-–]?\s*([^\n]{0,60})",
+    re.IGNORECASE,
+)
+_YEAR_TOKEN_RE = re.compile(r"\b(202[5-9]|203[0-2])\b")
+_BACKLOG_ZERO_RE = re.compile(
+    r"\b(no\s+(?:active|standing|current|live)?\s*backlogs?|zero\s+(?:active\s+)?backlogs?|0\s+(?:active\s+)?backlogs?|no\s+arrears)\b",
+    re.IGNORECASE,
+)
+_BACKLOG_MAX_RE = re.compile(
+    r"\b(?:max(?:imum)?|up\s*to|at\s+most|<=)\s*(\d+)\s*(?:active\s+)?(?:backlogs?|arrears?)\b|\b(?:active\s+)?backlogs?\s*[:\-–]\s*(\d+)\b",
+    re.IGNORECASE,
+)
+_HIST_BACKLOG_ZERO_RE = re.compile(
+    r"\b(no\s+(?:historical|history\s+of|dead|past)\s+(?:backlogs?|arrears?)|0\s+(?:historical|dead)\s+(?:backlogs?|arrears?)|zero\s+(?:historical|dead)\s+(?:backlogs?|arrears?))\b",
+    re.IGNORECASE,
+)
+_HIST_BACKLOG_MAX_RE = re.compile(
+    r"\b(?:max(?:imum)?|up\s*to|at\s+most|<=)\s*(\d+)\s*(?:historical|dead|past)\s+(?:backlogs?|arrears?)\b|\b(?:historical|dead)\s+(?:backlogs?|arrears?)\s*[:\-–]\s*(\d+)\b",
+    re.IGNORECASE,
+)
+_CLASS_10_12_BOTH_RE = re.compile(
+    r"(?:min(?:imum)?\s+)?(\d{2}(?:\.\d{1,2})?)\s*%\s*(?:or\s+above\s+)?(?:in\s+)?(?:(?:class\s*)?10(?:th)?\s*(?:and|&|/|,)\s*(?:class\s*)?12(?:th)?|x\s*(?:and|&|/)\s*xii|throughout)\b",
+    re.IGNORECASE,
+)
+_CLASS_10_RE = re.compile(
+    r"(?:(?:class\s*)?10(?:th)?|ssc|matric(?:ulation)?)\s*(?:percentage|marks|aggregate|score|cutoff)?\s*(?:>=|>|:|-|–|of|min(?:imum)?)?\s*(\d{2}(?:\.\d{1,2})?)\s*%|(\d{2}(?:\.\d{1,2})?)\s*%\s*(?:or\s+above\s+)?in\s+(?:class\s*)?10(?:th)?\b",
+    re.IGNORECASE,
+)
+_CLASS_12_RE = re.compile(
+    r"(?:(?:class\s*)?12(?:th)?|hsc|intermediate)\s*(?:percentage|marks|aggregate|score|cutoff)?\s*(?:>=|>|:|-|–|of|min(?:imum)?)?\s*(\d{2}(?:\.\d{1,2})?)\s*%|(\d{2}(?:\.\d{1,2})?)\s*%\s*(?:or\s+above\s+)?in\s+(?:class\s*)?12(?:th)?\b",
+    re.IGNORECASE,
+)
+_GAP_ZERO_RE = re.compile(
+    r"\b(no\s+(?:education(?:al)?|academic|study)\s+gap|zero\s+(?:education(?:al)?|academic)\s+gap|0\s+years?\s+(?:education(?:al)?|academic)?\s*gap)\b",
+    re.IGNORECASE,
+)
+_GAP_MAX_RE = re.compile(
+    r"\b(?:max(?:imum)?|up\s*to|at\s+most|<=)\s*(\d+)\s*years?\s*(?:of\s+)?(?:education(?:al)?|academic|study)?\s*gap\b|\b(?:education(?:al)?|academic)\s+gap\s*[:\-–]\s*(?:max(?:imum)?\s+)?(\d+)\s*years?\b",
+    re.IGNORECASE,
+)
+_DEGREE_PCT_RE = re.compile(
+    r"(?:min(?:imum)?\s+)?(\d{2}(?:\.\d{1,2})?)\s*%\s*(?:or\s+above\s+)?(?:in\s+)?(?:graduation|b\.?\s*tech|b\.?\s*e\.?|m\.?\s*tech|degree|aggregate\s+in\s+degree)|(?:graduation|degree|b\.?\s*tech)\s*(?:percentage|aggregate|marks)\s*(?:>=|>|:|-|–|of)?\s*(\d{2}(?:\.\d{1,2})?)\s*%",
+    re.IGNORECASE,
+)
+
+# Evidence-based opportunity source classification patterns (never assume ON_CAMPUS blindly)
+_POOL_CAMPUS_RE = re.compile(
+    r"\b(pool(?:ed)?\s+(?:campus|placement|recruitment|hiring)?\s*drive|pool(?:ed)?\s+campus|joint\s+campus\s+drive|inter[- ]college\s+(?:campus\s+)?(?:placement|recruitment|drive)|multi[- ]college\s+(?:placement\s+)?drive)\b",
+    re.IGNORECASE,
+)
+_OFF_CAMPUS_RE = re.compile(
+    r"\b(off[- ]?campus(?:\s+(?:placement|recruitment|hiring|drive|opportunity))?|open\s+(?:recruitment|hiring)\s+drive|open\s+to\s+all\s+colleges|national\s+(?:hiring|qualifier|recruitment)\s+(?:drive|test|challenge))\b",
+    re.IGNORECASE,
+)
+_ON_CAMPUS_RE = re.compile(
+    r"\b(on[- ]?campus(?:\s+(?:placement|recruitment|hiring|drive|opportunity))?|campus\s+(?:placement|recruitment|hiring)\s+drive|visiting\s+(?:our\s+)?campus|college[- ]specific\s+campus\s+drive|training\s*(?:and|&)\s*placement\s+cell|campus\s+placement\s+notice)\b",
+    re.IGNORECASE,
+)
+VALID_OPPORTUNITY_TYPES = frozenset({"ON_CAMPUS", "POOL_CAMPUS", "OFF_CAMPUS", "UNKNOWN"})
+_DEGREE_TOKENS = (
+    ("B.Tech", re.compile(r"\bb\.?\s*tech\b", re.IGNORECASE)),
+    ("B.E.", re.compile(r"\bb\.?\s*e\.?\b", re.IGNORECASE)),
+    ("M.Tech", re.compile(r"\bm\.?\s*tech\b", re.IGNORECASE)),
+    ("M.E.", re.compile(r"\bm\.?\s*e\.?\b", re.IGNORECASE)),
+    ("MCA", re.compile(r"\bmca\b", re.IGNORECASE)),
+    ("BCA", re.compile(r"\bbca\b", re.IGNORECASE)),
+    ("B.Sc", re.compile(r"\bb\.?\s*sc\b", re.IGNORECASE)),
+    ("M.Sc", re.compile(r"\bm\.?\s*sc\b", re.IGNORECASE)),
+    ("MBA", re.compile(r"\bmba\b", re.IGNORECASE)),
+    ("Dual Degree", re.compile(r"\bdual\s+degree\b", re.IGNORECASE)),
+)
+_BRANCH_TOKENS: Tuple[Tuple[str, re.Pattern], ...] = (
+    ("Computer Science", re.compile(r"\b(?:cse|cs&e|computer\s+science(?:\s+and\s+engineering)?|computer\s+engineering)\b", re.IGNORECASE)),
+    ("Information Technology", re.compile(r"\b(?:information\s+technology|information\s+science|\bit\b|ise)\b", re.IGNORECASE)),
+    ("Electronics and Communication", re.compile(r"\b(?:ece|electronics\s*(?:and|&)\s*communication(?:\s+engineering)?)\b", re.IGNORECASE)),
+    ("Electrical Engineering", re.compile(r"\b(?:electrical\s+engineering|\bee\b)\b", re.IGNORECASE)),
+    ("Electrical and Electronics Engineering", re.compile(r"\b(?:eee|electrical\s*(?:and|&)\s*electronics(?:\s+engineering)?)\b", re.IGNORECASE)),
+    ("Electronics and Instrumentation", re.compile(r"\b(?:eie|electronics\s*(?:and|&)\s*instrumentation)\b", re.IGNORECASE)),
+    ("Mechanical Engineering", re.compile(r"\b(?:mechanical\s+engineering|\bmech\b)\b", re.IGNORECASE)),
+    ("Civil Engineering", re.compile(r"\b(?:civil\s+engineering)\b", re.IGNORECASE)),
+    ("Chemical Engineering", re.compile(r"\b(?:chemical\s+engineering)\b", re.IGNORECASE)),
+    ("Mathematics and Computing", re.compile(r"\b(?:mathematics\s*(?:and|&)\s*computing|\bmnc\b)\b", re.IGNORECASE)),
+    ("Artificial Intelligence and Data Science", re.compile(r"\b(?:ai\s*/\s*ml|aiml|artificial\s+intelligence|data\s+science)\b", re.IGNORECASE)),
+    ("Metallurgical Engineering", re.compile(r"\b(?:metallurg(?:y|ical)\s*(?:engineering)?|\bmme\b)\b", re.IGNORECASE)),
+    ("Aerospace Engineering", re.compile(r"\b(?:aerospace\s+engineering|aeronautical\s+engineering)\b", re.IGNORECASE)),
+    ("Biotechnology", re.compile(r"\b(?:biotech(?:nology)?)\b", re.IGNORECASE)),
+    ("Industrial Engineering", re.compile(r"\b(?:industrial\s+engineering)\b", re.IGNORECASE)),
+)
+_EXCLUDED_BRANCH_LINE_RE = re.compile(
+    r"\b(?:except|excluding|not\s+eligible|ineligible|other\s+than)\b([^\n\.]{1,120})",
+    re.IGNORECASE,
+)
+_ALL_ENG_RE = re.compile(
+    r"\b(all\s+(?:b\.?\s*tech\s+)?(?:engineering\s+)?branches|open\s+to\s+all\s+branches|any\s+engineering\s+branch)\b",
+    re.IGNORECASE,
+)
+_CIRCUITAL_RE = re.compile(r"\b(circuital\s+branches?|circuit\s+branches?|circuital\s+only)\b", re.IGNORECASE)
+
+# Compensation regexes (strictly separating stipend vs CTC vs base vs bonus)
+_STIPEND_RE = re.compile(
+    r"(?:stipend|monthly\s+stipend|internship\s+stipend)[^\n\d₹]{0,25}(?:₹|rs\.?\s*|inr\s*)?(\d[\d,]*(?:\.\d+)?)\s*(k)?(?:\s*(?:/\s*mo(?:nth)?|per\s+month|p\.?m\.?))?",
+    re.IGNORECASE,
+)
+_STIPEND_ALT_RE = re.compile(
+    r"(?:₹|rs\.?\s*|inr\s*)(\d[\d,]*(?:\.\d+)?)\s*(k)?\s*(?:/\s*mo(?:nth)?|per\s+month|p\.?m\.?)\s*(?:stipend)?",
+    re.IGNORECASE,
+)
+_CTC_LPA_RE = re.compile(
+    r"(?:ctc|package|compensation|annual\s+ctc|total\s+ctc)[^\n\d₹]{0,25}(?:₹|rs\.?\s*|inr\s*)?(\d+(?:\.\d+)?)\s*(?:lpa|lakhs?(?:\s*per\s+annum|\s*p\.?a\.?)?)",
+    re.IGNORECASE,
+)
+_ANY_LPA_RE = re.compile(
+    r"(?:₹|rs\.?\s*|inr\s*)?(\d+(?:\.\d+)?)\s*(?:lpa|lakhs?\s*(?:per\s+annum|p\.?a\.?))",
+    re.IGNORECASE,
+)
+_BASE_SALARY_RE = re.compile(
+    r"(?:base(?:\s+salary)?|fixed(?:\s+pay|\s+ctc)?)[^\n\d₹]{0,25}(?:₹|rs\.?\s*|inr\s*)?(\d+(?:\.\d+)?)\s*(?:lpa|lakhs?)",
+    re.IGNORECASE,
+)
+_BONUS_RE = re.compile(
+    r"((?:joining|signing|relocation|performance)\s+bonus[^\n\.]{0,80}|esops?[^\n\.]{0,60})",
+    re.IGNORECASE,
+)
+_DURATION_RE = re.compile(
+    r"\b((?:\d+\s*[-–to]+\s*)?\d+\s*(?:months?|weeks?)\s*(?:internship|duration)?|duration\s*[:\-–]\s*[^\n,;]{2,40})\b",
+    re.IGNORECASE,
+)
+
+# Recruitment & Deadlines
+_DEADLINE_LINE_RE = re.compile(
+    r"\b(?:last\s+date(?:\s+to\s+(?:apply|register))?|application\s+deadline|registration\s+deadline|deadline|apply\s+by|register\s+by|closes?\s+on)\s*[:\-–]?\s*([^\n]{3,90})",
+    re.IGNORECASE,
+)
+_DATE_FORMATS = (
+    "%Y-%m-%d",
+    "%d-%m-%Y",
+    "%d/%m/%Y",
+    "%d %B %Y",
+    "%d %b %Y",
+    "%B %d, %Y",
+    "%b %d, %Y",
+    "%B %d %Y",
+    "%b %d %Y",
+    "%d.%m.%Y",
+)
+_DATE_CANDIDATE_RE = re.compile(
+    r"\b(\d{4}-\d{2}-\d{2}|\d{1,2}[-/\.]\d{1,2}[-/\.]\d{4}|\d{1,2}\s+(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+\d{4}|(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+\d{1,2},?\s+\d{4})\b",
+    re.IGNORECASE,
+)
+_REG_LINK_LINE_RE = re.compile(
+    r"(?:register|registration|apply|application\s+(?:link|form|portal)|form\s+link)\s*[:\-–]?\s*(https?://[^\s\)\],]+)",
+    re.IGNORECASE,
+)
+_ROUND_PATTERNS = (
+    ("Resume Shortlisting", re.compile(r"\bresume\s+shortlist(?:ing)?\b", re.IGNORECASE)),
+    ("Online Assessment / Coding Test", re.compile(r"\b(online\s+(?:assessment|test|coding\s+test)|coding\s+(?:round|test|assessment)|\boa\b|aptitude\s+test|hackerrank|codility)\b", re.IGNORECASE)),
+    ("Group Discussion", re.compile(r"\b(group\s+discussion|\bgd\b)\b", re.IGNORECASE)),
+    ("Technical Interview 1", re.compile(r"\b(technical\s+interview\s*(?:1|i|round\s*1)|tech\s+round\s*1)\b", re.IGNORECASE)),
+    ("Technical Interview 2", re.compile(r"\b(technical\s+interview\s*(?:2|ii|round\s*2)|tech\s+round\s*2)\b", re.IGNORECASE)),
+    ("Technical Interview", re.compile(r"\b(technical\s+(?:interview|round)s?)\b", re.IGNORECASE)),
+    ("System Design / Managerial Round", re.compile(r"\b(system\s+design|hiring\s+manager|managerial\s+round)\b", re.IGNORECASE)),
+    ("HR Interview", re.compile(r"\b(hr\s+(?:interview|round|discussion))\b", re.IGNORECASE)),
+)
+_DOC_PATTERNS = (
+    ("Updated Resume / CV", re.compile(r"\b(resume|cv)\b", re.IGNORECASE)),
+    ("Academic Transcripts / Grade Cards", re.compile(r"\b(transcripts?|mark\s*sheets?|grade\s*cards?)\b", re.IGNORECASE)),
+    ("College ID Card", re.compile(r"\b(college\s+id|student\s+id|id\s+card)\b", re.IGNORECASE)),
+    ("Government Photo ID", re.compile(r"\b(aadhaar|aadhar|pan\s+card|passport|govt\.?\s+id|government\s+id)\b", re.IGNORECASE)),
+    ("Passport-size Photograph", re.compile(r"\b(photograph|passport\s*size\s*photo)\b", re.IGNORECASE)),
+    ("10th & 12th Certificates", re.compile(r"\b(10th|12th|class\s*x|class\s*xii)\b", re.IGNORECASE)),
+    ("NOC / Bonafide Certificate", re.compile(r"\b(noc|bonafide)\b", re.IGNORECASE)),
+)
+
+
+def _try_parse_date_iso(text: str) -> Optional[str]:
+    match = _DATE_CANDIDATE_RE.search(text or "")
+    if not match:
+        return None
+    raw = re.sub(r"(\d+)(?:st|nd|rd|th)\b", r"\1", match.group(1).strip(), flags=re.IGNORECASE)
+    for fmt in _DATE_FORMATS:
+        try:
+            dt = datetime.strptime(raw, fmt)
+            return dt.strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+    return None
+
+
+def _parse_stipend_inr(num_str: str, k_flag: Optional[str]) -> Optional[int]:
+    try:
+        val = float(num_str.replace(",", ""))
+    except ValueError:
+        return None
+    if k_flag:
+        val *= 1000.0
+    if 1_000 <= val <= 500_000:
+        return int(round(val))
+    return None
+
+
+def parse_notice_pages(
+    pages: Sequence[Dict[str, Any]],
+    *,
+    filename: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Deterministically parse multi-page notice text into evidence-backed fields and conflicts."""
+    paragraphs = _iter_paragraphs(pages)
+    conflicts: List[Dict[str, Any]] = []
+
+    # Track multiple distinct observations for conflict-sensitive fields
+    cgpa_hits: List[Tuple[float, int, int, str]] = []
+    deadline_hits: List[Tuple[str, Optional[str], int, int, str]] = []
+    ctc_hits: List[Tuple[float, int, int, str]] = []
+    stipend_hits: List[Tuple[int, int, int, str]] = []
+    base_hits: List[Tuple[float, int, int, str]] = []
+
+    company_name = _missing_field()
+    company_website = _missing_field()
+    company_description = _missing_field()
+
+    role_title = _missing_field()
+    job_category = _missing_field()
+    job_description = _missing_field()
+    employment_type = _missing_field()
+    work_location = _missing_field()
+    work_mode = _missing_field()
+
+    found_degrees: Dict[str, Tuple[int, int, str]] = {}
+    found_branches: Dict[str, Tuple[int, int, str]] = {}
+    excluded_branches: Dict[str, Tuple[int, int, str]] = {}
+    all_eng_hit: Optional[Tuple[int, int, str]] = None
+    circuital_hit: Optional[Tuple[int, int, str]] = None
+    grad_years_found: Dict[int, Tuple[int, int, str]] = {}
+    backlog_hits: List[Tuple[int, int, int, str]] = []
+    hist_backlog_hits: List[Tuple[int, int, int, str]] = []
+    class_10_hits: List[Tuple[float, int, int, str]] = []
+    class_12_hits: List[Tuple[float, int, int, str]] = []
+    edu_gap_hits: List[Tuple[int, int, int, str]] = []
+    degree_pct_hits: List[Tuple[float, int, int, str]] = []
+    cgpa_scale_val: Optional[str] = None
+    opportunity_type_hits: Dict[str, Tuple[int, int, str]] = {}
+    experience_field = _missing_field()
+    other_conditions: List[str] = []
+
+    bonus_field = _missing_field()
+    duration_field = _missing_field()
+    reg_link = _missing_field()
+    found_rounds: Dict[str, Tuple[int, int, str]] = {}
+    found_docs: Dict[str, Tuple[int, int, str]] = {}
+    assessment_field = _missing_field()
+    interview_field = _missing_field()
+
+    for page_num, para_idx, text in paragraphs:
+        lower = text.lower()
+
+        # Company name
+        if company_name["status"] == "Missing":
+            m = _COMPANY_LINE_RE.search(text)
+            if m:
+                company_name = _field(
+                    m.group(1).strip(" .:-"),
+                    source_text=text,
+                    page=page_num,
+                    paragraph=para_idx,
+                    confidence=0.92,
+                    status="Unverified",
+                )
+            else:
+                m2 = _COMPANY_DRIVE_RE.search(text)
+                if m2:
+                    company_name = _field(
+                        m2.group(1).strip(" .:-"),
+                        source_text=text,
+                        page=page_num,
+                        paragraph=para_idx,
+                        confidence=0.82,
+                        status="Unverified",
+                    )
+
+        # Website vs registration link
+        for wm in _WEBSITE_RE.finditer(text):
+            url = wm.group(1).rstrip(".,;)")
+            is_reg = bool(
+                re.search(r"(forms\.gle|docs\.google\.com/forms|register|apply|careers|job|portal|superset|unstop)", url, re.IGNORECASE)
+                or _REG_LINK_LINE_RE.search(text)
+            )
+            if is_reg and reg_link["status"] == "Missing":
+                reg_link = _field(url, source_text=text, page=page_num, paragraph=para_idx, confidence=0.9, status="Unverified")
+            elif not is_reg and company_website["status"] == "Missing":
+                company_website = _field(url, source_text=text, page=page_num, paragraph=para_idx, confidence=0.82, status="Unverified")
+
+        if company_description["status"] == "Missing" and re.search(r"\b(about\s+(?:the\s+)?company|company\s+overview|is\s+a\s+leading)\b", text, re.IGNORECASE):
+            company_description = _field(text[:260], source_text=text, page=page_num, paragraph=para_idx, confidence=0.72, status="Unverified")
+
+        # Role / Employment type / Location / Work mode
+        if role_title["status"] == "Missing":
+            rm = _ROLE_LINE_RE.search(text)
+            if rm:
+                val = rm.group(1).strip(" .:-")
+                role_title = _field(val, source_text=text, page=page_num, paragraph=para_idx, confidence=0.9, status="Unverified")
+
+        if employment_type["status"] == "Missing":
+            if re.search(r"\b(6[- ]month\s+intern|summer\s+intern|internship\s*\+\s*ppo|intern\s*\+\s*fte|internship)\b", text, re.IGNORECASE):
+                emp_val = "Internship + PPO" if re.search(r"\b(ppo|fte|full[- ]time\s+conversion)\b", text, re.IGNORECASE) else "Internship"
+                employment_type = _field(emp_val, source_text=text, page=page_num, paragraph=para_idx, confidence=0.86, status="Unverified")
+            elif re.search(r"\b(full[- ]?time|fte|permanent)\b", text, re.IGNORECASE):
+                employment_type = _field("Full-Time", source_text=text, page=page_num, paragraph=para_idx, confidence=0.86, status="Unverified")
+
+        if work_location["status"] == "Missing":
+            lm = _LOCATION_LINE_RE.search(text)
+            if lm:
+                work_location = _field(lm.group(1).strip(" .:-"), source_text=text, page=page_num, paragraph=para_idx, confidence=0.88, status="Unverified")
+
+        if work_mode["status"] == "Missing":
+            if re.search(r"\bhybrid\b", text, re.IGNORECASE):
+                work_mode = _field("Hybrid", source_text=text, page=page_num, paragraph=para_idx, confidence=0.85, status="Unverified")
+            elif re.search(r"\b(remote|work\s+from\s+home|wfh)\b", text, re.IGNORECASE):
+                work_mode = _field("Remote", source_text=text, page=page_num, paragraph=para_idx, confidence=0.85, status="Unverified")
+            elif re.search(r"\b(on[- ]?site|in[- ]?office|work\s+from\s+office)\b", text, re.IGNORECASE):
+                work_mode = _field("Onsite", source_text=text, page=page_num, paragraph=para_idx, confidence=0.85, status="Unverified")
+
+        if job_description["status"] == "Missing" and re.search(r"\b(job\s+description|responsibilities|what\s+you(?:'ll|\s+will)\s+do)\b", text, re.IGNORECASE):
+            job_description = _field(text[:260], source_text=text, page=page_num, paragraph=para_idx, confidence=0.75, status="Unverified")
+
+        # Degrees
+        for deg_label, deg_pat in _DEGREE_TOKENS:
+            if deg_pat.search(text) and deg_label not in found_degrees:
+                found_degrees[deg_label] = (page_num, para_idx, text)
+
+        # Excluded branches first
+        excl_m = _EXCLUDED_BRANCH_LINE_RE.search(text)
+        excluded_span = excl_m.group(1) if excl_m else ""
+        if excluded_span:
+            for b_label, b_pat in _BRANCH_TOKENS:
+                if b_pat.search(excluded_span):
+                    excluded_branches[b_label] = (page_num, para_idx, text)
+
+        # All-engineering & circuital rules
+        if _ALL_ENG_RE.search(text) and all_eng_hit is None:
+            all_eng_hit = (page_num, para_idx, text)
+        if _CIRCUITAL_RE.search(text) and circuital_hit is None:
+            circuital_hit = (page_num, para_idx, text)
+
+        # Eligible branches (skip any branch matched inside exclusion clause on the same line)
+        positive_text = text.replace(excluded_span, "") if excluded_span else text
+        for b_label, b_pat in _BRANCH_TOKENS:
+            if b_pat.search(positive_text) and b_label not in found_branches:
+                found_branches[b_label] = (page_num, para_idx, text)
+
+        # Opportunity source classification (strictly evidence-based; never default to ON_CAMPUS)
+        if _POOL_CAMPUS_RE.search(text):
+            opportunity_type_hits.setdefault("POOL_CAMPUS", (page_num, para_idx, text))
+        elif _OFF_CAMPUS_RE.search(text):
+            opportunity_type_hits.setdefault("OFF_CAMPUS", (page_num, para_idx, text))
+        elif _ON_CAMPUS_RE.search(text):
+            opportunity_type_hits.setdefault("ON_CAMPUS", (page_num, para_idx, text))
+
+        # CGPA (with scale detection; never convert CGPA to percentage)
+        for cpat in _CGPA_PATTERNS:
+            for cm in cpat.finditer(text):
+                try:
+                    val = float(cm.group(1))
+                except ValueError:
+                    continue
+                if re.search(r"/\s*4(?:\.0)?\b|4[- ]point\s+scale", text, re.IGNORECASE):
+                    if 1.0 <= val <= 4.0:
+                        cgpa_hits.append((val, page_num, para_idx, text))
+                        cgpa_scale_val = "4.0"
+                elif 4.0 <= val <= 10.0:
+                    cgpa_hits.append((val, page_num, para_idx, text))
+                    if cgpa_scale_val is None:
+                        cgpa_scale_val = "10.0"
+
+        # Degree percentage cutoff (kept separate from CGPA)
+        dp_m = _DEGREE_PCT_RE.search(text)
+        if dp_m:
+            raw_dp = dp_m.group(1) or dp_m.group(2)
+            if raw_dp:
+                try:
+                    dp_val = float(raw_dp)
+                    if 35.0 <= dp_val <= 100.0:
+                        degree_pct_hits.append((dp_val, page_num, para_idx, text))
+                except ValueError:
+                    pass
+
+        # Graduation year
+        gm = _GRAD_YEAR_LINE_RE.search(text)
+        if gm:
+            for ym in _YEAR_TOKEN_RE.findall(gm.group(0)):
+                yr = int(ym)
+                if yr not in grad_years_found:
+                    grad_years_found[yr] = (page_num, para_idx, text)
+        elif re.search(r"\b(batch|graduat\w*|class\s+of)\b", lower):
+            for ym in _YEAR_TOKEN_RE.findall(text):
+                yr = int(ym)
+                if yr not in grad_years_found:
+                    grad_years_found[yr] = (page_num, para_idx, text)
+
+        # Historical backlogs (check before active backlogs so "no historical backlogs" is captured distinctly)
+        if _HIST_BACKLOG_ZERO_RE.search(text):
+            hist_backlog_hits.append((0, page_num, para_idx, text))
+        else:
+            hbm = _HIST_BACKLOG_MAX_RE.search(text)
+            if hbm:
+                raw_hb = hbm.group(1) or hbm.group(2)
+                if raw_hb is not None:
+                    hist_backlog_hits.append((int(raw_hb), page_num, para_idx, text))
+
+        # Active backlogs
+        if _BACKLOG_ZERO_RE.search(text) and not (
+            _HIST_BACKLOG_ZERO_RE.search(text) and "active" not in lower and "standing" not in lower and "current" not in lower
+        ):
+            backlog_hits.append((0, page_num, para_idx, text))
+        else:
+            bm = _BACKLOG_MAX_RE.search(text)
+            if bm and "historical" not in lower and "dead" not in lower:
+                raw_b = bm.group(1) or bm.group(2)
+                if raw_b is not None:
+                    backlog_hits.append((int(raw_b), page_num, para_idx, text))
+
+        # Class 10 & Class 12 percentage cutoffs
+        both_m = _CLASS_10_12_BOTH_RE.search(text)
+        if both_m:
+            try:
+                pct_val = float(both_m.group(1))
+                if 35.0 <= pct_val <= 100.0:
+                    class_10_hits.append((pct_val, page_num, para_idx, text))
+                    class_12_hits.append((pct_val, page_num, para_idx, text))
+            except ValueError:
+                pass
+        else:
+            c10_m = _CLASS_10_RE.search(text)
+            if c10_m:
+                raw_10 = c10_m.group(1) or c10_m.group(2)
+                if raw_10:
+                    try:
+                        v10 = float(raw_10)
+                        if 35.0 <= v10 <= 100.0:
+                            class_10_hits.append((v10, page_num, para_idx, text))
+                    except ValueError:
+                        pass
+            c12_m = _CLASS_12_RE.search(text)
+            if c12_m:
+                raw_12 = c12_m.group(1) or c12_m.group(2)
+                if raw_12:
+                    try:
+                        v12 = float(raw_12)
+                        if 35.0 <= v12 <= 100.0:
+                            class_12_hits.append((v12, page_num, para_idx, text))
+                    except ValueError:
+                        pass
+
+        # Education gap years
+        if _GAP_ZERO_RE.search(text):
+            edu_gap_hits.append((0, page_num, para_idx, text))
+        else:
+            gap_m = _GAP_MAX_RE.search(text)
+            if gap_m:
+                raw_g = gap_m.group(1) or gap_m.group(2)
+                if raw_g is not None:
+                    edu_gap_hits.append((int(raw_g), page_num, para_idx, text))
+
+        # Experience requirement
+        if experience_field["status"] == "Missing":
+            em = re.search(r"\b(\d+\+?\s*(?:years?|yrs?)\s+(?:of\s+)?experience|freshers?\s+(?:only|eligible|welcome)|0\s*[-–]\s*\d\s*(?:years?|yrs?))\b", text, re.IGNORECASE)
+            if em:
+                experience_field = _field(em.group(1), source_text=text, page=page_num, paragraph=para_idx, confidence=0.8, status="Unverified")
+
+        # Other explicit eligibility conditions (e.g., 10th/12th percentage, bond/service agreement)
+        if re.search(r"\b(10th|12th|service\s+agreement|bond|gap\s+year)\b", lower) and len(other_conditions) < 5:
+            other_conditions.append(text[:180])
+
+        # Compensation: Stipend vs Base vs CTC vs Bonus vs Duration
+        sm = _STIPEND_RE.search(text) or (_STIPEND_ALT_RE.search(text) if "intern" in lower or "stipend" in lower else None)
+        if sm:
+            st_val = _parse_stipend_inr(sm.group(1), sm.group(2))
+            if st_val is not None:
+                stipend_hits.append((st_val, page_num, para_idx, text))
+
+        base_m = _BASE_SALARY_RE.search(text)
+        if base_m:
+            try:
+                base_hits.append((float(base_m.group(1)), page_num, para_idx, text))
+            except ValueError:
+                pass
+
+        ctc_m = _CTC_LPA_RE.search(text) or (_ANY_LPA_RE.search(text) if not base_m else None)
+        if ctc_m:
+            try:
+                ctc_val = float(ctc_m.group(1))
+                if 1.0 <= ctc_val <= 200.0:
+                    ctc_hits.append((ctc_val, page_num, para_idx, text))
+            except ValueError:
+                pass
+
+        if bonus_field["status"] == "Missing":
+            bon_m = _BONUS_RE.search(text)
+            if bon_m:
+                bonus_field = _field(bon_m.group(1).strip(), source_text=text, page=page_num, paragraph=para_idx, confidence=0.78, status="Unverified")
+
+        if duration_field["status"] == "Missing" and ("intern" in lower or "duration" in lower):
+            dur_m = _DURATION_RE.search(text)
+            if dur_m:
+                duration_field = _field(dur_m.group(1).strip(), source_text=text, page=page_num, paragraph=para_idx, confidence=0.82, status="Unverified")
+
+        # Deadlines
+        dl_m = _DEADLINE_LINE_RE.search(text)
+        if dl_m:
+            dl_raw = dl_m.group(1).strip(" .;-")
+            dl_iso = _try_parse_date_iso(dl_raw)
+            deadline_hits.append((dl_raw, dl_iso, page_num, para_idx, text))
+
+        # Selection rounds & assessment / interview details
+        for r_label, r_pat in _ROUND_PATTERNS:
+            if r_pat.search(text) and r_label not in found_rounds:
+                found_rounds[r_label] = (page_num, para_idx, text)
+        if assessment_field["status"] == "Missing" and re.search(r"\b(online\s+(?:assessment|test)|coding\s+test|dsa|aptitude|duration\s*:\s*\d+\s*min)\b", lower):
+            assessment_field = _field(text[:220], source_text=text, page=page_num, paragraph=para_idx, confidence=0.76, status="Unverified")
+        if interview_field["status"] == "Missing" and re.search(r"\b(interview\s+(?:mode|process|details|schedule)|virtual\s+interview|on[- ]campus\s+interview)\b", lower):
+            interview_field = _field(text[:220], source_text=text, page=page_num, paragraph=para_idx, confidence=0.76, status="Unverified")
+
+        # Required documents
+        if re.search(r"\b(documents?\s+required|required\s+documents?|bring|attach|upload|carry|submit)\b", lower):
+            for d_label, d_pat in _DOC_PATTERNS:
+                if d_pat.search(text) and d_label not in found_docs:
+                    found_docs[d_label] = (page_num, para_idx, text)
+
+    # Deduplicate generic "Technical Interview" if numbered Tech 1/2 exist
+    if "Technical Interview 1" in found_rounds and "Technical Interview" in found_rounds:
+        found_rounds.pop("Technical Interview", None)
+
+    # Resolve conflict-sensitive fields safely (preserving BOTH sources on conflict!)
+    def _resolve_numeric_field(
+        hits: List[Tuple[Any, int, int, str]],
+        field_key: str,
+        label: str,
+        confidence: float = 0.88,
+    ) -> Dict[str, Any]:
+        if not hits:
+            return _missing_field()
+        distinct: Dict[Any, Tuple[int, int, str]] = {}
+        for val, pg, pr, txt in hits:
+            if val not in distinct:
+                distinct[val] = (pg, pr, txt)
+        if len(distinct) == 1:
+            val, (pg, pr, txt) = next(iter(distinct.items()))
+            return _field(val, source_text=txt, page=pg, paragraph=pr, confidence=confidence, status="Unverified")
+        sources = [
+            {"value": val, "page": pg, "paragraph": pr, "source_text": txt[:200]}
+            for val, (pg, pr, txt) in distinct.items()
+        ]
+        conflicts.append(
+            {
+                "field": field_key,
+                "label": label,
+                "reason": f"Multiple conflicting {label} values found in the notice.",
+                "sources": sources,
+            }
+        )
+        first_val, (pg, pr, txt) = next(iter(distinct.items()))
+        return _field(first_val, source_text=txt, page=pg, paragraph=pr, confidence=0.45, status="Conflicting")
+
+    cgpa_field = _resolve_numeric_field(cgpa_hits, "eligibility.cgpa_cutoff", "CGPA cutoff")
+    backlog_field = _resolve_numeric_field(backlog_hits, "eligibility.max_active_backlogs", "max active backlogs")
+    hist_backlog_field = _resolve_numeric_field(
+        hist_backlog_hits, "eligibility.max_historical_backlogs", "max historical backlogs"
+    )
+    class_10_field = _resolve_numeric_field(
+        class_10_hits, "eligibility.min_class_10_percentage", "minimum Class 10 percentage"
+    )
+    class_12_field = _resolve_numeric_field(
+        class_12_hits, "eligibility.min_class_12_percentage", "minimum Class 12 percentage"
+    )
+    edu_gap_field = _resolve_numeric_field(
+        edu_gap_hits, "eligibility.max_education_gap_years", "maximum education gap (years)"
+    )
+    degree_pct_field = _resolve_numeric_field(
+        degree_pct_hits, "eligibility.min_percentage_cutoff", "minimum degree percentage"
+    )
+    ctc_field = _resolve_numeric_field(ctc_hits, "compensation.annual_ctc_lpa", "annual CTC (LPA)")
+    base_field = _resolve_numeric_field(base_hits, "compensation.base_salary_lpa", "base salary (LPA)")
+    stipend_field = _resolve_numeric_field(stipend_hits, "compensation.monthly_stipend_inr", "monthly stipend (INR)")
+
+    # Resolve opportunity_type strictly from evidence (UNKNOWN if missing or conflicting)
+    if len(opportunity_type_hits) == 1:
+        resolved_opp_type, (ot_pg, ot_pr, ot_txt) = next(iter(opportunity_type_hits.items()))
+        opportunity_type_field = _field(
+            resolved_opp_type,
+            source_text=ot_txt,
+            page=ot_pg,
+            paragraph=ot_pr,
+            confidence=0.9,
+            status="Unverified",
+        )
+    elif len(opportunity_type_hits) > 1:
+        resolved_opp_type = "UNKNOWN"
+        first_src = next(iter(opportunity_type_hits.values()))
+        opportunity_type_field = _field(
+            "UNKNOWN",
+            source_text=first_src[2],
+            page=first_src[0],
+            paragraph=first_src[1],
+            confidence=0.4,
+            status="Ambiguous",
+        )
+        conflicts.append(
+            {
+                "field": "opportunity.opportunity_type",
+                "label": "Opportunity source classification",
+                "reason": (
+                    "Conflicting drive-type signals found ("
+                    + ", ".join(sorted(opportunity_type_hits.keys()))
+                    + "); officer review required."
+                ),
+                "sources": [
+                    {"value": k, "page": pg, "paragraph": pr, "source_text": txt[:200]}
+                    for k, (pg, pr, txt) in opportunity_type_hits.items()
+                ],
+            }
+        )
+    else:
+        resolved_opp_type = "UNKNOWN"
+        opportunity_type_field = _field(
+            "UNKNOWN",
+            source_text=None,
+            page=None,
+            paragraph=None,
+            confidence=0.0,
+            status="Missing",
+        )
+
+    # Deadlines conflict check
+    deadline_field = _missing_field()
+    deadline_iso: Optional[str] = None
+    if deadline_hits:
+        distinct_dl: Dict[str, Tuple[str, int, int, str]] = {}
+        for raw_dl, iso_dl, pg, pr, txt in deadline_hits:
+            key = iso_dl or raw_dl.lower()
+            if key not in distinct_dl:
+                distinct_dl[key] = (raw_dl, pg, pr, txt)
+        if len(distinct_dl) == 1:
+            key, (raw_dl, pg, pr, txt) = next(iter(distinct_dl.items()))
+            deadline_iso = key if re.match(r"^\d{4}-\d{2}-\d{2}$", key) else None
+            deadline_field = _field(
+                raw_dl,
+                source_text=txt,
+                page=pg,
+                paragraph=pr,
+                confidence=0.9 if deadline_iso else 0.72,
+                status="Unverified" if deadline_iso else "Ambiguous",
+            )
+        else:
+            sources = [
+                {"value": raw_dl, "iso": (k if re.match(r"^\d{4}-\d{2}-\d{2}$", k) else None), "page": pg, "paragraph": pr, "source_text": txt[:200]}
+                for k, (raw_dl, pg, pr, txt) in distinct_dl.items()
+            ]
+            conflicts.append(
+                {
+                    "field": "recruitment.application_deadline",
+                    "label": "Application deadline",
+                    "reason": "Multiple conflicting application deadlines found in the notice.",
+                    "sources": sources,
+                }
+            )
+            first_key, (raw_dl, pg, pr, txt) = next(iter(distinct_dl.items()))
+            deadline_iso = first_key if re.match(r"^\d{4}-\d{2}-\d{2}$", first_key) else None
+            deadline_field = _field(raw_dl, source_text=txt, page=pg, paragraph=pr, confidence=0.4, status="Conflicting")
+
+    # Assemble branches & degrees fields
+    if found_branches:
+        first_src = next(iter(found_branches.values()))
+        eligible_branches_field = _field(
+            list(found_branches.keys()),
+            source_text=first_src[2],
+            page=first_src[0],
+            paragraph=first_src[1],
+            confidence=0.88,
+            status="Unverified",
+        )
+    elif all_eng_hit:
+        eligible_branches_field = _field(
+            ["All Engineering Branches"],
+            source_text=all_eng_hit[2],
+            page=all_eng_hit[0],
+            paragraph=all_eng_hit[1],
+            confidence=0.85,
+            status="Unverified",
+        )
+    elif circuital_hit:
+        eligible_branches_field = _field(
+            ["Circuital Branches"],
+            source_text=circuital_hit[2],
+            page=circuital_hit[0],
+            paragraph=circuital_hit[1],
+            confidence=0.84,
+            status="Unverified",
+        )
+    else:
+        eligible_branches_field = _missing_field()
+
+    excluded_branches_field = (
+        _field(
+            list(excluded_branches.keys()),
+            source_text=next(iter(excluded_branches.values()))[2],
+            page=next(iter(excluded_branches.values()))[0],
+            paragraph=next(iter(excluded_branches.values()))[1],
+            confidence=0.86,
+            status="Unverified",
+        )
+        if excluded_branches
+        else _missing_field()
+    )
+
+    degree_field = (
+        _field(
+            list(found_degrees.keys()),
+            source_text=next(iter(found_degrees.values()))[2],
+            page=next(iter(found_degrees.values()))[0],
+            paragraph=next(iter(found_degrees.values()))[1],
+            confidence=0.88,
+            status="Unverified",
+        )
+        if found_degrees
+        else _missing_field()
+    )
+
+    grad_year_field = (
+        _field(
+            sorted(grad_years_found.keys()),
+            source_text=next(iter(grad_years_found.values()))[2],
+            page=next(iter(grad_years_found.values()))[0],
+            paragraph=next(iter(grad_years_found.values()))[1],
+            confidence=0.88,
+            status="Unverified",
+        )
+        if grad_years_found
+        else _missing_field()
+    )
+
+    # Role category inference (lightweight, clearly marked Unverified)
+    role_str = str(role_title.get("value") or "").lower()
+    if any(k in role_str for k in ("sde", "software", "backend", "frontend", "full", "developer", "engineer")):
+        job_category = _field("Software Engineering", source_text=role_title.get("source_text"), page=role_title.get("page"), paragraph=role_title.get("paragraph"), confidence=0.82, status="Unverified")
+    elif any(k in role_str for k in ("data", "ml", "ai", "analyst")):
+        job_category = _field("Data / AI Engineering", source_text=role_title.get("source_text"), page=role_title.get("page"), paragraph=role_title.get("paragraph"), confidence=0.8, status="Unverified")
+
+    # Package summary (strictly distinguishes monthly stipend vs annual CTC)
+    pkg_parts: List[str] = []
+    if stipend_field["value"] is not None:
+        pkg_parts.append(f"₹{int(stipend_field['value']):,}/month (Internship Stipend)")
+    if ctc_field["value"] is not None:
+        pkg_parts.append(f"₹{ctc_field['value']:g} LPA (Annual CTC)")
+    if base_field["value"] is not None:
+        pkg_parts.append(f"₹{base_field['value']:g} LPA (Annual Base)")
+    package_summary = (
+        _field(
+            " | ".join(pkg_parts),
+            source_text=stipend_field.get("source_text") or ctc_field.get("source_text") or base_field.get("source_text"),
+            page=stipend_field.get("page") or ctc_field.get("page") or base_field.get("page"),
+            paragraph=stipend_field.get("paragraph") or ctc_field.get("paragraph") or base_field.get("paragraph"),
+            confidence=0.86,
+            status="Conflicting" if (ctc_field["status"] == "Conflicting" or stipend_field["status"] == "Conflicting") else "Unverified",
+        )
+        if pkg_parts
+        else _missing_field()
+    )
+
+    rounds_field = (
+        _field(
+            list(found_rounds.keys()),
+            source_text=next(iter(found_rounds.values()))[2],
+            page=next(iter(found_rounds.values()))[0],
+            paragraph=next(iter(found_rounds.values()))[1],
+            confidence=0.85,
+            status="Unverified",
+        )
+        if found_rounds
+        else _missing_field()
+    )
+
+    docs_field = (
+        _field(
+            list(found_docs.keys()),
+            source_text=next(iter(found_docs.values()))[2],
+            page=next(iter(found_docs.values()))[0],
+            paragraph=next(iter(found_docs.values()))[1],
+            confidence=0.82,
+            status="Unverified",
+        )
+        if found_docs
+        else _missing_field()
+    )
+
+    structured_data: Dict[str, Any] = {
+        "company": {
+            "company_name": company_name,
+            "company_website": company_website,
+            "company_description": company_description,
+        },
+        "opportunity": {
+            "role_title": role_title,
+            "opportunity_type": opportunity_type_field,
+            "job_category": job_category,
+            "job_description": job_description,
+            "employment_type": employment_type,
+            "work_location": work_location,
+            "work_mode": work_mode,
+        },
+        "eligibility": {
+            "degree_requirements": degree_field,
+            "eligible_branches": eligible_branches_field,
+            "excluded_branches": excluded_branches_field,
+            "all_engineering_branches": _field(
+                bool(all_eng_hit),
+                source_text=all_eng_hit[2] if all_eng_hit else None,
+                page=all_eng_hit[0] if all_eng_hit else None,
+                paragraph=all_eng_hit[1] if all_eng_hit else None,
+                confidence=0.85 if all_eng_hit else 0.0,
+                status="Unverified" if all_eng_hit else "Missing",
+            ),
+            "circuital_only": _field(
+                bool(circuital_hit and not found_branches),
+                source_text=circuital_hit[2] if circuital_hit else None,
+                page=circuital_hit[0] if circuital_hit else None,
+                paragraph=circuital_hit[1] if circuital_hit else None,
+                confidence=0.84 if circuital_hit else 0.0,
+                status="Unverified" if circuital_hit else "Missing",
+            ),
+            "cgpa_cutoff": cgpa_field,
+            "cgpa_scale": (
+                _field(cgpa_scale_val, source_text=cgpa_field.get("source_text"), page=cgpa_field.get("page"), paragraph=cgpa_field.get("paragraph"), confidence=0.85, status="Unverified")
+                if cgpa_scale_val
+                else _missing_field()
+            ),
+            "min_percentage_cutoff": degree_pct_field,
+            "graduation_year": grad_year_field,
+            "max_active_backlogs": backlog_field,
+            "max_historical_backlogs": hist_backlog_field,
+            "min_class_10_percentage": class_10_field,
+            "min_class_12_percentage": class_12_field,
+            "max_education_gap_years": edu_gap_field,
+            "experience_requirements": experience_field,
+            "other_conditions": (
+                _field(other_conditions, source_text=other_conditions[0], page=1, paragraph=1, confidence=0.72, status="Unverified")
+                if other_conditions
+                else _missing_field()
+            ),
+        },
+        "compensation": {
+            "package_summary": package_summary,
+            "annual_ctc_lpa": ctc_field,
+            "base_salary_lpa": base_field,
+            "monthly_stipend_inr": stipend_field,
+            "internship_duration": duration_field,
+            "bonus_or_additional": bonus_field,
+        },
+        "recruitment": {
+            "application_deadline": deadline_field,
+            "deadline_iso": deadline_iso,
+            "registration_link": reg_link,
+            "selection_rounds": rounds_field,
+            "round_count": _field(len(found_rounds), confidence=0.85, status="Unverified") if found_rounds else _missing_field(),
+            "assessment_details": assessment_field,
+            "interview_info": interview_field,
+            "required_documents": docs_field,
+        },
+    }
+
+    missing_fields, ambiguous_fields = summarize_field_gaps(structured_data)
+    extraction_status = "conflict_detected" if conflicts else "needs_review"
+
+    default_title = (
+        f"{company_name['value']} — {role_title['value']}"
+        if company_name["value"] and role_title["value"]
+        else company_name["value"]
+        or role_title["value"]
+        or (Path(filename).stem if filename else "Uploaded Placement Notice")
+    )
+
+    return {
+        "title": str(default_title)[:255],
+        "company_name": company_name["value"],
+        "role_title": role_title["value"],
+        "opportunity_type": resolved_opp_type,
+        "deadline_iso": deadline_iso,
+        "structured_data": structured_data,
+        "conflicts": conflicts,
+        "missing_fields": missing_fields,
+        "ambiguous_fields": ambiguous_fields,
+        "extraction_status": extraction_status,
+    }
+
+
+def summarize_field_gaps(structured_data: Dict[str, Any]) -> Tuple[List[str], List[str]]:
+    """Collect missing and ambiguous/low-confidence field paths for review highlighting."""
+    important_paths = (
+        ("company", "company_name"),
+        ("opportunity", "role_title"),
+        ("opportunity", "employment_type"),
+        ("opportunity", "work_location"),
+        ("eligibility", "degree_requirements"),
+        ("eligibility", "eligible_branches"),
+        ("eligibility", "cgpa_cutoff"),
+        ("eligibility", "graduation_year"),
+        ("eligibility", "max_active_backlogs"),
+        ("compensation", "package_summary"),
+        ("recruitment", "application_deadline"),
+        ("recruitment", "registration_link"),
+        ("recruitment", "selection_rounds"),
+        ("recruitment", "required_documents"),
+    )
+    missing: List[str] = []
+    ambiguous: List[str] = []
+    for section, key in important_paths:
+        item = (structured_data.get(section) or {}).get(key)
+        if not isinstance(item, dict):
+            missing.append(f"{section}.{key}")
+            continue
+        st = item.get("status", "Missing")
+        if st == "Missing" or item.get("value") is None:
+            missing.append(f"{section}.{key}")
+        elif st in ("Ambiguous", "Conflicting") or float(item.get("confidence") or 0.0) < 0.65:
+            ambiguous.append(f"{section}.{key}")
+    return missing, ambiguous
+
+
+def detect_cross_notice_conflicts(
+    *,
+    new_company: Optional[str],
+    new_structured: Dict[str, Any],
+    existing_notices: Sequence[Any],
+) -> List[Dict[str, Any]]:
+    """Compare a newly uploaded notice against earlier notices for the same company to flag conflicts."""
+    if not new_company or not new_company.strip():
+        return []
+    norm_company = new_company.strip().lower()
+    cross_conflicts: List[Dict[str, Any]] = []
+
+    compare_specs = (
+        ("eligibility", "cgpa_cutoff", "CGPA cutoff"),
+        ("eligibility", "max_active_backlogs", "Max active backlogs"),
+        ("compensation", "annual_ctc_lpa", "Annual CTC (LPA)"),
+        ("compensation", "monthly_stipend_inr", "Monthly stipend (INR)"),
+        ("recruitment", "application_deadline", "Application deadline"),
+    )
+
+    for existing in existing_notices:
+        ex_company = (getattr(existing, "company_name", None) or "").strip().lower()
+        if ex_company != norm_company:
+            continue
+        ex_data = getattr(existing, "structured_data", None) or {}
+        for section, key, label in compare_specs:
+            new_f = (new_structured.get(section) or {}).get(key)
+            old_f = (ex_data.get(section) or {}).get(key)
+            if not isinstance(new_f, dict) or not isinstance(old_f, dict):
+                continue
+            new_val = new_f.get("value")
+            old_val = old_f.get("value")
+            if new_val is None or old_val is None:
+                continue
+            if str(new_val).strip().lower() != str(old_val).strip().lower():
+                new_f["status"] = "Conflicting"
+                cross_conflicts.append(
+                    {
+                        "field": f"{section}.{key}",
+                        "label": label,
+                        "reason": (
+                            f"Conflicting {label} across two notices for {new_company}: "
+                            f"'{old_val}' vs '{new_val}'."
+                        ),
+                        "sources": [
+                            {
+                                "notice_id": getattr(existing, "notice_id", None),
+                                "notice_title": getattr(existing, "title", None),
+                                "value": old_val,
+                                "page": old_f.get("page"),
+                                "source_text": old_f.get("source_text"),
+                            },
+                            {
+                                "notice_id": "current_upload",
+                                "notice_title": "Current uploaded notice",
+                                "value": new_val,
+                                "page": new_f.get("page"),
+                                "source_text": new_f.get("source_text"),
+                            },
+                        ],
+                    }
+                )
+    return cross_conflicts

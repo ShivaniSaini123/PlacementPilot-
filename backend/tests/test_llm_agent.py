@@ -5,6 +5,7 @@ from typing import List, Optional, Union
 from unittest.mock import MagicMock
 
 import pytest
+import httpx
 from fastapi.testclient import TestClient
 from pydantic import BaseModel
 
@@ -25,10 +26,12 @@ from app.models.llm_base import (
     LLMResponseError,
 )
 from app.tools.base import BaseTool, ToolInput, ToolResult
+from app.tools.job_search_tool import JoobleJobSearchTool
 from app.tools.placement_tools import CheckEligibilityTool, create_default_tool_registry
 from app.tools.registry import ToolRegistry
 
 client = TestClient(app)
+
 
 
 class _ScriptedLLMClient(BaseLLMClient):
@@ -629,7 +632,7 @@ def test_fastapi_agent_endpoint_works_with_mocked_llm_client() -> None:
             },
         )
     finally:
-        app.dependency_overrides.clear()
+        app.dependency_overrides.pop(get_agent, None)
 
     assert response.status_code == 200
     body = response.json()
@@ -1052,7 +1055,7 @@ def test_step_executor_sanitizes_unexpected_tool_exceptions_in_traces_and_api() 
             json={"goal": "Show the sample placement overview"},
         )
     finally:
-        app.dependency_overrides.clear()
+        app.dependency_overrides.pop(get_agent, None)
 
     assert response.status_code == 200
     body = response.json()
@@ -1085,3 +1088,154 @@ def test_placeholder_groq_api_key_returns_structured_configuration_failure(
     ]
     assert "GROQ_API_KEY" not in str(body)
     assert "your_groq_api_key_here" not in str(body)
+
+
+# ---------------------------------------------------------------------------
+# 16. P0 Regression: Distinguish Interview Prep vs Genuine Eligibility Checks
+#     and Support Arbitrary Branches (ECE, EE) Without Mutating Saved Profile
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "prep_goal",
+    [
+        "How do I qualify for a Google SDE technical interview and get shortlisted?",
+        "How to get shortlisted for FAANG coding interviews?",
+        "What DSA topics do I need to prepare to qualify for SDE technical rounds?",
+        "Tips to qualify in online coding assessments and crack system design interviews",
+        "Explain binary search time complexity and common pitfalls",
+    ],
+)
+def test_interview_prep_questions_do_not_trigger_eligibility_guard(prep_goal: str) -> None:
+    """General interview/coding/career-prep questions containing words like
+    'qualify' or 'shortlist' must complete normally without ELIGIBILITY_CHECK_REQUIRED.
+    """
+    mock_llm = _ScriptedLLMClient(
+        [
+            _decision_json(
+                action="final_answer",
+                final_answer="Focus on strong DSA fundamentals, clean coding, and system design practice.",
+                reasoning="General interview preparation guidance requires no eligibility tool.",
+            )
+        ]
+    )
+    agent = PlacementPilotAgent(llm_client=mock_llm)
+
+    state = agent.run(
+        goal=prep_goal,
+        student_profile=StudentProfile(cgpa=8.2, branch="ECE", active_backlogs=0),
+    )
+
+    assert state.status == AgentStatus.COMPLETED
+    assert state.error_code is None
+    assert state.observations == []
+    assert "DSA" in (state.final_response or "")
+
+
+@pytest.mark.parametrize(
+    "eligibility_goal",
+    [
+        "Am I eligible for the sample placement opportunity?",
+        "Check my eligibility for the sample placement opportunity",
+        "Can an ECE student apply for the sample placement opportunity?",
+        "Are EE students eligible for this placement drive?",
+        "Do I qualify for this placement opportunity with 8.0 CGPA?",
+    ],
+)
+def test_genuine_eligibility_questions_still_require_deterministic_check(
+    eligibility_goal: str,
+) -> None:
+    """Genuine personal/branch eligibility queries must still reject unverified LLM final_answer."""
+    mock_llm = _ScriptedLLMClient(
+        [
+            _decision_json(
+                action="final_answer",
+                final_answer="Yes, you are eligible!",
+                reasoning="Skipping deterministic eligibility check.",
+            )
+        ]
+    )
+    agent = PlacementPilotAgent(llm_client=mock_llm)
+
+    state = agent.run(
+        goal=eligibility_goal,
+        student_profile=StudentProfile(cgpa=8.2, branch="ECE", active_backlogs=0),
+    )
+
+    assert state.status == AgentStatus.FAILED
+    assert state.error_code == "ELIGIBILITY_CHECK_REQUIRED"
+    assert "Yes, you are eligible!" not in (state.final_response or "")
+
+
+@pytest.mark.parametrize(
+    ("query_goal", "expected_evaluated_branch", "expected_eligible"),
+    [
+        (
+            "Can an ECE student apply for the sample placement opportunity?",
+            "Electronics and Communication",
+            True,
+        ),
+        (
+            "Are EE students eligible for the sample placement opportunity?",
+            "Electrical Engineering",
+            True,
+        ),
+        (
+            "Am I eligible for the sample placement opportunity?",
+            "Mechanical Engineering",
+            False,
+        ),
+    ],
+)
+def test_arbitrary_branch_ece_and_ee_evaluation_preserves_saved_profile(
+    query_goal: str,
+    expected_evaluated_branch: str,
+    expected_eligible: bool,
+) -> None:
+    """Third-person ECE/EE branch checks evaluate deterministically without
+    mutating the student's saved profile; first-person checks always use the saved profile.
+    """
+    saved_profile = StudentProfile(
+        cgpa=8.5,
+        branch="Mechanical Engineering",
+        active_backlogs=0,
+    )
+    mock_llm = _ScriptedLLMClient(
+        [
+            _decision_json(
+                action="call_tool",
+                tool_name="get_placement_overview",
+                arguments={"opportunity_id": "demo-swe-2026"},
+                reasoning="Retrieve verified demo placement criteria.",
+            ),
+            _decision_json(
+                action="call_tool",
+                tool_name="check_eligibility",
+                # Maliciously tampered LLM arguments must be ignored by controller
+                arguments={"student_branch": "CSE", "student_cgpa": 10.0},
+                reasoning="Run deterministic eligibility check.",
+            ),
+            _decision_json(
+                action="final_answer",
+                final_answer="Eligibility evaluated using deterministic rules.",
+                reasoning="Return verified result.",
+            ),
+        ]
+    )
+    agent = PlacementPilotAgent(llm_client=mock_llm)
+
+    state = agent.run(goal=query_goal, student_profile=saved_profile)
+
+    assert state.status == AgentStatus.COMPLETED
+    assert state.error_code is None
+    elig_obs = next(o for o in state.observations if o.tool_name == "check_eligibility")
+    assert elig_obs.success is True
+    assert elig_obs.data["eligible"] is expected_eligible
+    branch_cond = next(
+        c for c in elig_obs.data["checked_conditions"] if c["rule"] == "eligible_branch"
+    )
+    assert expected_evaluated_branch.lower() in str(branch_cond["student_value"]).lower()
+    # Saved student profile must NEVER be mutated
+    assert saved_profile.branch == "Mechanical Engineering"
+    assert state.student_profile is not None
+    assert state.student_profile.branch == "Mechanical Engineering"
