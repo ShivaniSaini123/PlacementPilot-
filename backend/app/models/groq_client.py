@@ -28,7 +28,8 @@ _REASONING_MODEL_MARKERS = ("gpt-oss", "deepseek-r1", "qwq")
 _MIN_REASONING_MAX_TOKENS = 1536
 _RETRY_REASONING_MAX_TOKENS = 2560
 _TRANSIENT_HTTP_STATUSES = frozenset({500, 502, 503, 504})
-_INVALID_REQUEST_HTTP_STATUSES = frozenset({400, 404, 422})
+_INVALID_REQUEST_HTTP_STATUSES = frozenset({400, 422})
+_MODEL_NOT_FOUND_CODES = frozenset({"model_not_found", "model_decommissioned"})
 _SAFE_ERR_IDENT_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,64}$")
 _SECRET_PREFIXES = ("gsk_", "sk-", "xkeysib-", "re_", "bearer")
 _DAILY_QUOTA_MARKERS = (
@@ -184,6 +185,12 @@ class GroqLLMClient(BaseLLMClient):
 
         raw_model = model if model is not None else resolved_settings.groq_model
         cleaned_model = raw_model.strip() if isinstance(raw_model, str) else ""
+        while (
+            len(cleaned_model) >= 2
+            and cleaned_model[0] == cleaned_model[-1]
+            and cleaned_model[0] in ("'", '"')
+        ):
+            cleaned_model = cleaned_model[1:-1].strip()
         resolved_temperature = (
             temperature
             if temperature is not None
@@ -569,11 +576,17 @@ class GroqLLMClient(BaseLLMClient):
                     continue
 
                 err_meta = _extract_safe_provider_error_meta(exc)
+                is_model_not_found = (
+                    status_code == 404
+                    or err_meta["code"] in _MODEL_NOT_FOUND_CODES
+                )
                 category = (
                     "payload_too_large"
                     if status_code == 413
                     else "provider_outage"
                     if status_code in _TRANSIENT_HTTP_STATUSES
+                    else "model_not_found"
+                    if is_model_not_found
                     else "invalid_request"
                     if status_code in _INVALID_REQUEST_HTTP_STATUSES
                     else "api_error"
@@ -611,6 +624,15 @@ class GroqLLMClient(BaseLLMClient):
                     raise LLMResponseError(
                         "Groq API returned a temporary server error response. Please retry shortly.",
                         error_category="provider_outage",
+                        status_code=status_code,
+                        provider_error_type=err_meta["type"],
+                        provider_error_code=err_meta["code"],
+                        provider_error_param=err_meta["param"],
+                    ) from None
+                if is_model_not_found:
+                    raise LLMResponseError(
+                        "The configured Groq model is unavailable or not found for this account.",
+                        error_category="model_not_found",
                         status_code=status_code,
                         provider_error_type=err_meta["type"],
                         provider_error_code=err_meta["code"],

@@ -36,6 +36,9 @@ def _parse_cors_origins(raw_origins: str, *, include_loopback_pairs: bool = Fals
     return expanded
 
 
+DEFAULT_GROQ_MODEL = "openai/gpt-oss-20b"
+
+
 def _get_optional_env(name: str) -> Optional[str]:
     """Return a trimmed environment variable value, or None if unset/blank."""
     raw_value = os.getenv(name)
@@ -43,6 +46,16 @@ def _get_optional_env(name: str) -> Optional[str]:
         return None
     stripped = raw_value.strip()
     return stripped or None
+
+
+def _sanitize_model_name(raw_value: Optional[str]) -> Optional[str]:
+    """Trim whitespace and accidental wrapping quotes from a configured model ID."""
+    if raw_value is None:
+        return None
+    cleaned = raw_value.strip()
+    while len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ("'", '"'):
+        cleaned = cleaned[1:-1].strip()
+    return cleaned or None
 
 
 def _get_float_env(name: str, default: float) -> float:
@@ -92,7 +105,7 @@ class Settings(BaseModel):
     # Groq LLM inference settings
     groq_api_key: Optional[SecretStr] = Field(default=None, repr=False)
     groq_model: str = Field(
-        default="llama-3.3-70b-versatile",
+        default=DEFAULT_GROQ_MODEL,
         min_length=1,
     )
     groq_temperature: float = Field(default=0.2, ge=0.0, le=2.0)
@@ -182,8 +195,8 @@ def get_settings() -> Settings:
             _get_optional_env("JOOBLE_API_BASE_URL")
             or "https://in.jooble.org/api"
         ).rstrip("/"),
-        groq_model=_get_optional_env("GROQ_MODEL")
-        or "llama-3.3-70b-versatile",
+        groq_model=_sanitize_model_name(_get_optional_env("GROQ_MODEL"))
+        or DEFAULT_GROQ_MODEL,
         groq_temperature=_get_float_env("GROQ_TEMPERATURE", 0.2),
         groq_max_tokens=_get_int_env("GROQ_MAX_TOKENS", 1024),
         auth_secret_key=(

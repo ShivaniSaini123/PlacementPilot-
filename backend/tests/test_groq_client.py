@@ -100,9 +100,33 @@ def test_settings_groq_defaults_when_env_unset(monkeypatch: pytest.MonkeyPatch) 
     try:
         settings = get_settings()
         assert settings.groq_api_key is None
-        assert settings.groq_model == "llama-3.3-70b-versatile"
+        assert settings.groq_model == "openai/gpt-oss-20b"
         assert settings.groq_temperature == 0.2
         assert settings.groq_max_tokens == 1024
+    finally:
+        get_settings.cache_clear()
+
+
+@pytest.mark.parametrize(
+    ("raw_model", "expected_model"),
+    [
+        ('"openai/gpt-oss-20b"', "openai/gpt-oss-20b"),
+        ("'openai/gpt-oss-20b'", "openai/gpt-oss-20b"),
+        ('  "openai/gpt-oss-20b"  ', "openai/gpt-oss-20b"),
+        ('""', "openai/gpt-oss-20b"),
+    ],
+)
+def test_settings_sanitizes_wrapped_quotes_on_groq_model(
+    monkeypatch: pytest.MonkeyPatch,
+    raw_model: str,
+    expected_model: str,
+) -> None:
+    """Accidental wrapping quotes in GROQ_MODEL env vars must be stripped safely."""
+    monkeypatch.setenv("GROQ_MODEL", raw_model)
+    get_settings.cache_clear()
+    try:
+        settings = get_settings()
+        assert settings.groq_model == expected_model
     finally:
         get_settings.cache_clear()
 
@@ -240,8 +264,11 @@ def test_groq_client_generate_respects_per_call_overrides() -> None:
     )
 
     call_kwargs = mock_sdk.chat.completions.create.call_args.kwargs
+    assert call_kwargs["model"] == "openai/gpt-oss-20b"
     assert call_kwargs["temperature"] == 0.7
-    assert call_kwargs["max_tokens"] == 128
+    assert call_kwargs["max_completion_tokens"] == 128
+    assert "max_tokens" not in call_kwargs
+    assert call_kwargs["reasoning_effort"] == "low"
 
 
 def test_groq_client_generate_rejects_empty_prompts_and_invalid_overrides() -> None:
@@ -328,7 +355,8 @@ def test_groq_client_accepts_valid_int_temperature_and_max_tokens_bounds() -> No
     call_kwargs = mock_sdk.chat.completions.create.call_args.kwargs
     assert call_kwargs["temperature"] == 1.0
     assert isinstance(call_kwargs["temperature"], float)
-    assert call_kwargs["max_tokens"] == 32768
+    assert call_kwargs["max_completion_tokens"] == 32768
+    assert "max_tokens" not in call_kwargs
 
 
 # ---------------------------------------------------------------------------
@@ -639,13 +667,13 @@ def test_groq_error_diagnostics_distinguish_400_413_503_empty_and_never_leak_sec
 
     # 1. HTTP 400 invalid_request with safe structured provider codes and secret in raw message
     err_400 = groq.BadRequestError(
-        message=f"Model decommissioned secret={secret}",
+        message=f"Invalid request secret={secret}",
         response=_make_httpx_response(400),
         body={
             "error": {
                 "type": "invalid_request_error",
-                "code": "model_decommissioned",
-                "param": "model",
+                "code": "json_validate_failed",
+                "param": "response_format",
                 "message": f"Sensitive raw prose bearing {secret}",
             }
         },
@@ -660,11 +688,53 @@ def test_groq_error_diagnostics_distinguish_400_413_503_empty_and_never_leak_sec
     assert exc_400.value.error_category == "invalid_request"
     assert exc_400.value.status_code == 400
     assert exc_400.value.provider_error_type == "invalid_request_error"
-    assert exc_400.value.provider_error_code == "model_decommissioned"
-    assert exc_400.value.provider_error_param == "model"
-    assert "model_decommissioned" in caplog.text
+    assert exc_400.value.provider_error_code == "json_validate_failed"
+    assert exc_400.value.provider_error_param == "response_format"
+    assert "json_validate_failed" in caplog.text
     assert secret not in caplog.text
     assert "Sensitive raw prose" not in caplog.text
+
+    # 1b. HTTP 404 NotFoundError (model_not_found) and HTTP 400 model_decommissioned -> model_not_found
+    err_404 = groq.NotFoundError(
+        message=f"Model not found secret={secret}",
+        response=_make_httpx_response(404),
+        body={
+            "error": {
+                "type": "invalid_request_error",
+                "code": "model_not_found",
+                "param": None,
+                "message": f"The model does not exist {secret}",
+            }
+        },
+    )
+    client_404 = GroqLLMClient(
+        settings=Settings(groq_api_key=secret, groq_model='"llama-3.3-70b-versatile"'),
+        client=_make_injected_client(side_effect=err_404),
+    )
+    assert client_404.config.model == "llama-3.3-70b-versatile"
+    with caplog.at_level(logging.ERROR):
+        with pytest.raises(LLMResponseError) as exc_404:
+            client_404.generate("System", "User")
+    assert exc_404.value.error_category == "model_not_found"
+    assert exc_404.value.status_code == 404
+    assert exc_404.value.provider_error_code == "model_not_found"
+    assert "model_not_found" in caplog.text
+    assert secret not in caplog.text
+
+    err_decomm = groq.BadRequestError(
+        message="Decommissioned",
+        response=_make_httpx_response(400),
+        body={"error": {"type": "invalid_request_error", "code": "model_decommissioned", "param": "model"}},
+    )
+    client_decomm = GroqLLMClient(
+        settings=Settings(groq_api_key=secret, groq_model="llama-3.3-70b-versatile"),
+        client=_make_injected_client(side_effect=err_decomm),
+    )
+    with pytest.raises(LLMResponseError) as exc_decomm:
+        client_decomm.generate("System", "User")
+    assert exc_decomm.value.error_category == "model_not_found"
+    assert exc_decomm.value.status_code == 400
+    assert exc_decomm.value.provider_error_code == "model_decommissioned"
 
     # 2. HTTP 413 payload_too_large (and empty-content retry must NOT re-send 413)
     err_413 = groq.APIStatusError(

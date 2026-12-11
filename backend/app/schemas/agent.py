@@ -125,6 +125,10 @@ _SAFE_LLM_RESPONSE_CLASSIFICATION_MESSAGES: Dict[str, str] = {
         "The AI provider rejected the model request configuration (HTTP 400). "
         "Please retry or ask an administrator to verify the configured Groq model."
     ),
+    "model_not_found": (
+        "The configured AI model is unavailable for this provider account (HTTP 404). "
+        "Please ask an administrator to update GROQ_MODEL."
+    ),
     "missing_choices": (
         "The AI provider returned an incomplete response. Please retry."
     ),

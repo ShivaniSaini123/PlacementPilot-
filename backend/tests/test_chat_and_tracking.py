@@ -479,6 +479,12 @@ def test_chat_short_question_succeeds_with_compact_prompt_and_distinct_provider_
             "HTTP 400",
         ),
         (
+            LLMResponseError("Model not found", error_category="model_not_found", status_code=404),
+            "LLM_RESPONSE_ERROR",
+            "model_not_found",
+            "HTTP 404",
+        ),
+        (
             LLMResponseError("Empty", error_category="empty_content"),
             "LLM_RESPONSE_ERROR",
             "empty_content",
