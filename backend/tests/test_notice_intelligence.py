@@ -440,3 +440,62 @@ def test_notice_lifecycle_eligibility_conflicts_qa_tasks_and_timeline(
         assert client.get("/api/tasks").json()["total"] >= 4
     finally:
         get_settings.cache_clear()
+
+
+def test_notice_qa_answers_criteria_and_requirements_deterministically_without_groq(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Queries asking for 'criteria' or 'requirements' on an uploaded notice resolve with 0 Groq calls."""
+    emergent_notice = """
+    CAMPUS PLACEMENT NOTICE
+    Company: Emergent Labs
+    Role: Software Engineer Intern 2027
+    Eligible Degrees: B.Tech, M.Tech
+    Eligible Branches: CSE, IT, ECE, Electrical Engineering
+    Minimum CGPA: 7.5
+    Graduation Year: 2027
+    Backlogs: 0 active backlogs allowed
+    Application Deadline: 2027-02-20
+    """
+    ing = client.post(
+        "/api/notices/upload",
+        files={"file": ("emergent_2027.txt", emergent_notice.encode("utf-8"), "text/plain")},
+        data={"title": "Emergent 2027 Internship Notice"},
+    )
+    assert ing.status_code == 200
+    notice_id = ing.json()["notice"]["notice_id"]
+    approve = client.put(
+        f"/api/notices/{notice_id}/review",
+        json={"approve": True, "change_summary": "Verified"},
+    )
+    assert approve.status_code == 200
+
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    get_settings.cache_clear()
+    try:
+        # Matches "Emergent Labs" via primary token "emergent" + keyword "criteria"
+        q_criteria = client.post(
+            "/api/chat",
+            json={"message": "what is the criteria for emergent 2027"},
+        )
+        assert q_criteria.status_code == 200
+        body = q_criteria.json()
+        assert body["status"] == "completed"
+        assert body["error_code"] is None
+        assert "Emergent" in body["reply"]
+        assert "7.5" in body["reply"]
+        assert "2027" in body["reply"]
+        assert "Source:" in body["reply"]
+
+        # Matches "requirements" phrasing as well
+        q_req = client.post(
+            "/api/chat",
+            json={"message": "What are the eligibility requirements for Emergent Labs?"},
+        )
+        assert q_req.status_code == 200
+        req_body = q_req.json()
+        assert req_body["status"] == "completed"
+        assert "7.5" in req_body["reply"]
+        assert "CSE" in req_body["reply"] or "Electrical" in req_body["reply"]
+    finally:
+        get_settings.cache_clear()

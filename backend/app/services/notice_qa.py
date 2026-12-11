@@ -48,6 +48,33 @@ def _cite(notice: PlacementNoticeRecord, field_dict: Dict[str, Any]) -> str:
     return citation
 
 
+_GENERIC_COMPANY_STOPWORDS = frozenset(
+    {
+        "campus",
+        "college",
+        "company",
+        "drive",
+        "global",
+        "group",
+        "india",
+        "intern",
+        "internship",
+        "labs",
+        "limited",
+        "notice",
+        "placement",
+        "private",
+        "services",
+        "software",
+        "solutions",
+        "systems",
+        "tech",
+        "technologies",
+        "the",
+    }
+)
+
+
 def _match_companies_in_query(
     text: str,
     notices: List[PlacementNoticeRecord],
@@ -56,8 +83,22 @@ def _match_companies_in_query(
     matched: List[PlacementNoticeRecord] = []
     for n in notices:
         cname = (n.company_name or "").strip()
-        if cname and cname.lower() in lower:
+        if not cname:
+            continue
+        cname_lower = cname.lower()
+        if cname_lower in lower:
             matched.append(n)
+            continue
+        # Match distinct leading company token (e.g. "Emergent" for "Emergent Labs")
+        tokens = re.findall(r"[a-z0-9]+", cname_lower)
+        if tokens:
+            primary = tokens[0]
+            if (
+                len(primary) >= 4
+                and primary not in _GENERIC_COMPANY_STOPWORDS
+                and re.search(rf"\b{re.escape(primary)}\b", lower)
+            ):
+                matched.append(n)
     # Prefer human-approved notices first, then most recently updated
     matched.sort(key=lambda n: (0 if n.status == "approved" else 1))
     return matched
@@ -475,6 +516,103 @@ def try_answer_notice_question(
                 f"{_cite(dl_notice, dl_f)}"
             ),
             "notices_used": [dl_notice.notice_id],
+        }
+
+    # 5f. General eligibility criteria / requirements for a matched company or referenced notice
+    if re.search(r"\b(criteria|criterion|requirements?|qualifications?|cutoffs?|eligibility)\b", lower):
+        deg_n, deg_f = _pick_field_from_company_notices(related_same_company, "eligibility", "degree_requirements")
+        br_n, br_f = _pick_field_from_company_notices(related_same_company, "eligibility", "eligible_branches")
+        all_eng_n, all_eng_f = _pick_field_from_company_notices(related_same_company, "eligibility", "all_engineering_branches")
+        circ_n, circ_f = _pick_field_from_company_notices(related_same_company, "eligibility", "circuital_only")
+        cgpa_n, cgpa_f = _pick_field_from_company_notices(related_same_company, "eligibility", "cgpa_cutoff")
+        cgpa_scale_n, cgpa_scale_f = _pick_field_from_company_notices(related_same_company, "eligibility", "cgpa_scale")
+        pct_n, pct_f = _pick_field_from_company_notices(related_same_company, "eligibility", "min_percentage_cutoff")
+        gy_n, gy_f = _pick_field_from_company_notices(related_same_company, "eligibility", "graduation_year")
+        bk_n, bk_f = _pick_field_from_company_notices(related_same_company, "eligibility", "max_active_backlogs")
+        hbk_n, hbk_f = _pick_field_from_company_notices(related_same_company, "eligibility", "max_historical_backlogs")
+        c10_n, c10_f = _pick_field_from_company_notices(related_same_company, "eligibility", "min_class_10_percentage")
+        c12_n, c12_f = _pick_field_from_company_notices(related_same_company, "eligibility", "min_class_12_percentage")
+        gap_n, gap_f = _pick_field_from_company_notices(related_same_company, "eligibility", "max_education_gap_years")
+        other_n, other_f = _pick_field_from_company_notices(related_same_company, "eligibility", "other_conditions")
+        dl_n, dl_f = _pick_field_from_company_notices(related_same_company, "recruitment", "application_deadline")
+
+        def _fmt_list_or_val(val: Any) -> str:
+            if isinstance(val, list):
+                return ", ".join(str(x) for x in val) if val else "Not disclosed in notice"
+            if val is None or val == "":
+                return "Not disclosed in notice"
+            return str(val)
+
+        if br_f.get("value"):
+            branches_str = _fmt_list_or_val(br_f.get("value"))
+            branches_meta = br_f
+        elif all_eng_f.get("value"):
+            branches_str = "All engineering branches"
+            branches_meta = all_eng_f
+        elif circ_f.get("value"):
+            branches_str = "Circuital branches only"
+            branches_meta = circ_f
+        else:
+            branches_str = "Not disclosed in notice"
+            branches_meta = br_f
+
+        cgpa_str = "Not disclosed in notice"
+        if cgpa_f.get("value") is not None:
+            scale_val = cgpa_scale_f.get("value")
+            cgpa_str = f"{cgpa_f['value']}" + (f" / {scale_val}" if scale_val else "")
+        elif pct_f.get("value") is not None:
+            cgpa_str = f"{pct_f['value']}%"
+
+        lines = [
+            f"Eligibility criteria for {target.company_name or target.title} — {target.role_title or 'Role not specified'} "
+            f"(Notice: {target.title}, v{target.current_version}, status: {target.status}):",
+            f"• Degree: {_fmt_list_or_val(deg_f.get('value'))} [{deg_f.get('status', 'Missing')}]",
+            f"• Branches: {branches_str} [{branches_meta.get('status', 'Missing')}]",
+            f"• Minimum CGPA / Percentage: {cgpa_str} [{cgpa_f.get('status', 'Missing') if cgpa_f.get('value') is not None else pct_f.get('status', 'Missing')}]",
+            f"• Graduation Year: {_fmt_list_or_val(gy_f.get('value'))} [{gy_f.get('status', 'Missing')}]",
+            f"• Max Active Backlogs: {_fmt_list_or_val(bk_f.get('value'))} [{bk_f.get('status', 'Missing')}]",
+        ]
+        if hbk_f.get("value") is not None:
+            lines.append(f"• Max Historical Backlogs: {hbk_f['value']} [{hbk_f.get('status', 'Unverified')}]")
+        if c10_f.get("value") is not None:
+            lines.append(f"• Class 10 Minimum: {c10_f['value']}% [{c10_f.get('status', 'Unverified')}]")
+        if c12_f.get("value") is not None:
+            lines.append(f"• Class 12 Minimum: {c12_f['value']}% [{c12_f.get('status', 'Unverified')}]")
+        if gap_f.get("value") is not None:
+            lines.append(f"• Max Education Gap: {gap_f['value']} year(s) [{gap_f.get('status', 'Unverified')}]")
+        if other_f.get("value"):
+            lines.append(f"• Additional Conditions: {_fmt_list_or_val(other_f.get('value'))} [{other_f.get('status', 'Unverified')}]")
+        if dl_f.get("value"):
+            lines.append(f"• Application Deadline: {dl_f['value']} [{dl_f.get('status', 'Unverified')}]")
+
+        # Include primary source citation from the first populated criterion
+        cited_pair = next(
+            (
+                (n_ref, f_ref)
+                for n_ref, f_ref in (
+                    (cgpa_n, cgpa_f),
+                    (br_n, br_f),
+                    (deg_n, deg_f),
+                    (gy_n, gy_f),
+                    (bk_n, bk_f),
+                    (dl_n, dl_f),
+                )
+                if f_ref.get("value") not in (None, "", [])
+            ),
+            (target, cgpa_f),
+        )
+        lines.append(_cite(cited_pair[0], cited_pair[1]))
+
+        all_conflicts = [c for n in related_same_company for c in (n.conflicts or [])]
+        if all_conflicts:
+            lines.append("\nConflicting criteria flagged across notices:")
+            for c in all_conflicts:
+                lines.append(f"• {c.get('label')}: {c.get('reason')}")
+
+        return {
+            "intent": "notice_criteria_qa",
+            "reply": "\n".join(lines),
+            "notices_used": [n.notice_id for n in related_same_company],
         }
 
     return None

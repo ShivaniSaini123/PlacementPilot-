@@ -105,7 +105,31 @@ _SAFE_PUBLIC_ERROR_MESSAGES: Dict[str, str] = {
         "Could not reach the AI provider. Please try again shortly."
     ),
     "LLM_RESPONSE_ERROR": (
-        "The AI provider returned an invalid or oversized response. Please retry or start a fresh chat."
+        "The AI provider returned an invalid or unexpected response. Please retry or start a fresh chat."
+    ),
+}
+
+_SAFE_LLM_RESPONSE_CLASSIFICATION_MESSAGES: Dict[str, str] = {
+    "payload_too_large": (
+        "The request exceeded the AI provider's per-request token limit (HTTP 413). "
+        "Please start a fresh chat or shorten your message."
+    ),
+    "provider_outage": (
+        "The AI provider is temporarily unavailable. Please retry in a moment."
+    ),
+    "empty_content": (
+        "The AI provider returned an empty response before completing the answer. "
+        "Please retry or rephrase your question."
+    ),
+    "invalid_request": (
+        "The AI provider rejected the model request configuration (HTTP 400). "
+        "Please retry or ask an administrator to verify the configured Groq model."
+    ),
+    "missing_choices": (
+        "The AI provider returned an incomplete response. Please retry."
+    ),
+    "malformed_usage": (
+        "The AI provider returned malformed response metadata. Please retry."
     ),
 }
 
@@ -218,10 +242,21 @@ class AgentRunResponse(BaseModel):
             for observation in state.observations
         ]
 
-        public_failure_message = _SAFE_PUBLIC_ERROR_MESSAGES.get(
-            state.error_code or "",
-            _DEFAULT_PUBLIC_ERROR_MESSAGE,
-        )
+        if state.error_code == "LLM_RESPONSE_ERROR":
+            classification = (
+                state.observability.error_classification
+                if state.observability is not None
+                else None
+            ) or ""
+            public_failure_message = _SAFE_LLM_RESPONSE_CLASSIFICATION_MESSAGES.get(
+                classification,
+                _SAFE_PUBLIC_ERROR_MESSAGES["LLM_RESPONSE_ERROR"],
+            )
+        else:
+            public_failure_message = _SAFE_PUBLIC_ERROR_MESSAGES.get(
+                state.error_code or "",
+                _DEFAULT_PUBLIC_ERROR_MESSAGE,
+            )
 
         public_errors = (
             list(state.errors)

@@ -50,10 +50,16 @@ class LLMResponseError(LLMError):
         *,
         error_category: str = "response_error",
         status_code: Optional[int] = None,
+        provider_error_type: Optional[str] = None,
+        provider_error_code: Optional[str] = None,
+        provider_error_param: Optional[str] = None,
     ) -> None:
         super().__init__(message)
         self.error_category = error_category
         self.status_code = status_code
+        self.provider_error_type = provider_error_type
+        self.provider_error_code = provider_error_code
+        self.provider_error_param = provider_error_param
 
 
 class LLMUsage(BaseModel):

@@ -1,5 +1,6 @@
 """Unit tests for Groq configuration and GroqLLMClient using mocked responses."""
 
+import logging
 import traceback
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -548,3 +549,185 @@ def test_secret_api_key_never_leaks_in_error_messages_or_tracebacks() -> None:
         assert "sensitive provider payload" not in str(caught_exc)
         assert secret not in formatted_tb
         assert "sensitive provider payload" not in formatted_tb
+
+
+# ---------------------------------------------------------------------------
+# Reasoning-model token handling & safe diagnostic categorization tests
+# ---------------------------------------------------------------------------
+
+
+def test_groq_reasoning_model_uses_max_completion_tokens_and_falls_back_when_unsupported() -> None:
+    """Reasoning models use max_completion_tokens when supported and fall back when SDK lacks it."""
+    mock_sdk = _make_injected_client(
+        return_value=_make_mock_completion(
+            content='{"action":"final_answer","tool_name":null,"arguments":{},"final_answer":"ok","reasoning":"done"}',
+            model="openai/gpt-oss-120b",
+        )
+    )
+    client = GroqLLMClient(
+        settings=Settings(groq_api_key="gsk_fake_key", groq_model="openai/gpt-oss-120b"),
+        client=mock_sdk,
+    )
+    client.generate("Return JSON.", "what is the criteria for emergent 2027")
+
+    kwargs = mock_sdk.chat.completions.create.call_args.kwargs
+    assert kwargs["max_completion_tokens"] == 1536
+    assert "max_tokens" not in kwargs
+    assert kwargs["reasoning_effort"] == "low"
+
+    # Legacy/custom SDK stub without max_completion_tokens or reasoning_effort parameters
+    captured: dict = {}
+
+    def _legacy_create(model, messages, temperature, max_tokens):
+        captured.update(
+            {
+                "model": model,
+                "messages": messages,
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+            }
+        )
+        return _make_mock_completion(content="ok", model="openai/gpt-oss-120b")
+
+    legacy_sdk = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=_legacy_create))
+    )
+    legacy_client = GroqLLMClient(
+        settings=Settings(groq_api_key="gsk_fake_key", groq_model="openai/gpt-oss-120b"),
+        client=legacy_sdk,
+    )
+    assert legacy_client.generate("System", "User").content == "ok"
+    assert captured["max_tokens"] == 1536
+
+
+def test_groq_reasoning_model_retries_once_when_optional_param_rejected_with_400() -> None:
+    """If Groq returns HTTP 400 rejecting reasoning_effort, retry once without it and succeed."""
+    bad_req = groq.BadRequestError(
+        message="Invalid parameter reasoning_effort",
+        response=_make_httpx_response(400),
+        body={
+            "error": {
+                "type": "invalid_request_error",
+                "code": "invalid_parameter",
+                "param": "reasoning_effort",
+                "message": "Unsupported parameter reasoning_effort",
+            }
+        },
+    )
+    ok_resp = _make_mock_completion(content="recovered", model="openai/gpt-oss-120b")
+    mock_sdk = _make_injected_client(side_effect=[bad_req, ok_resp])
+    client = GroqLLMClient(
+        settings=Settings(groq_api_key="gsk_fake_key", groq_model="openai/gpt-oss-120b"),
+        client=mock_sdk,
+    )
+
+    resp = client.generate("System", "User")
+    assert resp.content == "recovered"
+    assert mock_sdk.chat.completions.create.call_count == 2
+    first_kwargs = mock_sdk.chat.completions.create.call_args_list[0].kwargs
+    second_kwargs = mock_sdk.chat.completions.create.call_args_list[1].kwargs
+    assert first_kwargs["reasoning_effort"] == "low"
+    assert "reasoning_effort" not in second_kwargs
+    assert second_kwargs["max_completion_tokens"] == 1536
+
+
+def test_groq_error_diagnostics_distinguish_400_413_503_empty_and_never_leak_secrets(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """HTTP 400, 413, 503, empty content, missing choices, and malformed usage map distinctly and safely."""
+    secret = "gsk_never_expose_in_diagnostics_999"
+
+    # 1. HTTP 400 invalid_request with safe structured provider codes and secret in raw message
+    err_400 = groq.BadRequestError(
+        message=f"Model decommissioned secret={secret}",
+        response=_make_httpx_response(400),
+        body={
+            "error": {
+                "type": "invalid_request_error",
+                "code": "model_decommissioned",
+                "param": "model",
+                "message": f"Sensitive raw prose bearing {secret}",
+            }
+        },
+    )
+    client_400 = GroqLLMClient(
+        settings=Settings(groq_api_key=secret, groq_model="llama-3.3-70b-versatile"),
+        client=_make_injected_client(side_effect=err_400),
+    )
+    with caplog.at_level(logging.ERROR):
+        with pytest.raises(LLMResponseError) as exc_400:
+            client_400.generate("System", "User")
+    assert exc_400.value.error_category == "invalid_request"
+    assert exc_400.value.status_code == 400
+    assert exc_400.value.provider_error_type == "invalid_request_error"
+    assert exc_400.value.provider_error_code == "model_decommissioned"
+    assert exc_400.value.provider_error_param == "model"
+    assert "model_decommissioned" in caplog.text
+    assert secret not in caplog.text
+    assert "Sensitive raw prose" not in caplog.text
+
+    # 2. HTTP 413 payload_too_large (and empty-content retry must NOT re-send 413)
+    err_413 = groq.APIStatusError(
+        message="Request too large",
+        response=_make_httpx_response(413),
+        body={"error": {"type": "tokens", "code": "rate_limit_exceeded"}},
+    )
+    sdk_empty_then_413 = _make_injected_client(
+        side_effect=[_make_mock_completion(content="", model="openai/gpt-oss-120b"), err_413]
+    )
+    client_413 = GroqLLMClient(
+        settings=Settings(groq_api_key=secret, groq_model="openai/gpt-oss-120b"),
+        client=sdk_empty_then_413,
+    )
+    with pytest.raises(LLMResponseError) as exc_413:
+        client_413.generate("Return JSON.", "User")
+    assert exc_413.value.error_category == "payload_too_large"
+    assert exc_413.value.status_code == 413
+    assert sdk_empty_then_413.chat.completions.create.call_count == 2  # No 3rd call after 413
+
+    # 3. HTTP 503 provider_outage
+    err_503 = groq.APIStatusError(
+        message="Unavailable",
+        response=_make_httpx_response(503),
+        body={"error": {"type": "server_error", "code": "service_unavailable"}},
+    )
+    client_503 = GroqLLMClient(
+        settings=Settings(groq_api_key=secret),
+        client=_make_injected_client(side_effect=err_503),
+    )
+    with pytest.raises(LLMResponseError) as exc_503:
+        client_503.generate("System", "User")
+    assert exc_503.value.error_category == "provider_outage"
+    assert exc_503.value.status_code == 503
+
+    # 4. Empty content -> error_category="empty_content"
+    client_empty = GroqLLMClient(
+        settings=Settings(groq_api_key=secret),
+        client=_make_injected_client(return_value=_make_mock_completion(content="   ")),
+    )
+    with pytest.raises(LLMResponseError) as exc_empty:
+        client_empty.generate("System", "User")
+    assert exc_empty.value.error_category == "empty_content"
+
+    # 5. Missing choices -> error_category="missing_choices"
+    client_missing = GroqLLMClient(
+        settings=Settings(groq_api_key=secret),
+        client=_make_injected_client(return_value=SimpleNamespace(choices=[], model="llama-3.3-70b-versatile")),
+    )
+    with pytest.raises(LLMResponseError) as exc_missing:
+        client_missing.generate("System", "User")
+    assert exc_missing.value.error_category == "missing_choices"
+
+    # 6. Malformed usage -> error_category="malformed_usage"
+    bad_usage = SimpleNamespace(
+        model="llama-3.3-70b-versatile",
+        choices=[SimpleNamespace(finish_reason="stop", message=SimpleNamespace(content="ok"))],
+        usage=SimpleNamespace(prompt_tokens="bad", completion_tokens=1, total_tokens=1),
+    )
+    client_usage = GroqLLMClient(
+        settings=Settings(groq_api_key=secret),
+        client=_make_injected_client(return_value=bad_usage),
+    )
+    with pytest.raises(LLMResponseError) as exc_usage:
+        client_usage.generate("System", "User")
+    assert exc_usage.value.error_category == "malformed_usage"

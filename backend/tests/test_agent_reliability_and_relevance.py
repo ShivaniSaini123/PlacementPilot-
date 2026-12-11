@@ -126,9 +126,11 @@ def test_groq_reasoning_model_sets_low_effort_raises_min_tokens_and_retries_empt
     first_kwargs = sdk.chat.completions.create.call_args_list[0].kwargs
     second_kwargs = sdk.chat.completions.create.call_args_list[1].kwargs
     assert first_kwargs["reasoning_effort"] == "low"
-    assert first_kwargs["max_tokens"] == 1536
+    assert first_kwargs["max_completion_tokens"] == 1536
+    assert "max_tokens" not in first_kwargs
     assert second_kwargs["reasoning_effort"] == "low"
-    assert second_kwargs["max_tokens"] == 2560
+    assert second_kwargs["max_completion_tokens"] == 2560
+    assert "max_tokens" not in second_kwargs
     assert secret not in caplog.text
 
 

@@ -18,7 +18,7 @@ from app.database.placement_models import (
     SavedOpportunityRecord,
 )
 from app.main import app
-from app.models.llm_base import BaseLLMClient, LLMResponse
+from app.models.llm_base import BaseLLMClient, LLMResponse, LLMResponseError
 from app.tools.database_tools import (
     FilterRecentJobsTool,
     GetPlacementStatusTool,
@@ -432,3 +432,85 @@ def test_chat_api_validation_and_student_profile_endpoints() -> None:
     assert get_resp.status_code == 200
     assert get_resp.json()["branch"] == "EE"
     assert get_resp.json()["degree"] == "B.Tech"
+
+
+def test_chat_short_question_succeeds_with_compact_prompt_and_distinct_provider_errors() -> None:
+    """Short questions succeed with compact system prompts; 413/400/empty/503/bad-JSON surface distinct safe messages."""
+    short_llm = _ScriptedChatLLM(
+        [
+            _decision(
+                "final_answer",
+                "Answer directly when no uploaded notice or verified listing exists.",
+                final_answer=(
+                    "No verified placement notice for Emergent 2027 is currently uploaded. "
+                    "Please check the official Emergent 2027 posting or upload the campus notice."
+                ),
+            )
+        ]
+    )
+    app.dependency_overrides[get_chat_llm_client] = lambda: short_llm
+    try:
+        resp = client.post(
+            "/api/chat",
+            json={"message": "what is the criteria for emergent 2027"},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["status"] == "completed"
+        assert body["error_code"] is None
+        assert "Emergent 2027" in body["reply"]
+        # Verify prompt/tool-schema overhead stays compact (<7,500 chars on Turn 1)
+        assert len(short_llm.calls) == 1
+        assert len(short_llm.calls[0]["system_prompt"]) < 7000
+    finally:
+        app.dependency_overrides.pop(get_chat_llm_client, None)
+
+    cases = [
+        (
+            LLMResponseError("Too large", error_category="payload_too_large", status_code=413),
+            "LLM_RESPONSE_ERROR",
+            "payload_too_large",
+            "HTTP 413",
+        ),
+        (
+            LLMResponseError("Bad request", error_category="invalid_request", status_code=400),
+            "LLM_RESPONSE_ERROR",
+            "invalid_request",
+            "HTTP 400",
+        ),
+        (
+            LLMResponseError("Empty", error_category="empty_content"),
+            "LLM_RESPONSE_ERROR",
+            "empty_content",
+            "empty response",
+        ),
+        (
+            LLMResponseError("Outage", error_category="provider_outage", status_code=503),
+            "LLM_RESPONSE_ERROR",
+            "provider_outage",
+            "temporarily unavailable",
+        ),
+        (
+            "not valid json at all",
+            "DECISION_PARSE_ERROR",
+            "invalid_json",
+            "could not complete",
+        ),
+    ]
+    for scripted_outcome, expected_code, expected_classification, expected_phrase in cases:
+        err_llm = _ScriptedChatLLM([scripted_outcome])
+        app.dependency_overrides[get_chat_llm_client] = lambda llm=err_llm: llm
+        try:
+            r = client.post(
+                "/api/chat",
+                json={"message": "what is the criteria for emergent 2027"},
+            )
+            assert r.status_code == 200
+            data = r.json()
+            assert data["status"] == "failed"
+            assert data["error_code"] == expected_code
+            assert expected_phrase.lower() in data["reply"].lower()
+            run_detail = client.get(f"/api/agent/runs/{data['run_id']}").json()
+            assert run_detail["observability"]["error_classification"] == expected_classification
+        finally:
+            app.dependency_overrides.pop(get_chat_llm_client, None)

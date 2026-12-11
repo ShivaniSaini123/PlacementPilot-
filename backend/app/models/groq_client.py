@@ -1,5 +1,6 @@
 """Groq LLM client implementation built on the official Groq Python SDK."""
 
+import inspect
 import logging
 import re
 import time
@@ -27,6 +28,9 @@ _REASONING_MODEL_MARKERS = ("gpt-oss", "deepseek-r1", "qwq")
 _MIN_REASONING_MAX_TOKENS = 1536
 _RETRY_REASONING_MAX_TOKENS = 2560
 _TRANSIENT_HTTP_STATUSES = frozenset({500, 502, 503, 504})
+_INVALID_REQUEST_HTTP_STATUSES = frozenset({400, 404, 422})
+_SAFE_ERR_IDENT_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,64}$")
+_SECRET_PREFIXES = ("gsk_", "sk-", "xkeysib-", "re_", "bearer")
 _DAILY_QUOTA_MARKERS = (
     "tokens per day",
     "(tpd)",
@@ -86,9 +90,48 @@ def _is_daily_quota_error(exc: Exception, retry_after_seconds: Optional[float]) 
 
 
 def _is_reasoning_model(model_name: str) -> bool:
-    """Return True for Groq reasoning models that consume max_tokens on internal thinking."""
+    """Return True for Groq reasoning models that consume completion tokens on internal thinking."""
     lowered = model_name.strip().lower()
     return any(marker in lowered for marker in _REASONING_MODEL_MARKERS)
+
+
+def _supports_parameter(fn: Any, param_name: str) -> bool:
+    """Return True when the callable accepts param_name explicitly or via **kwargs."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return True
+    if param_name in sig.parameters:
+        return True
+    return any(
+        param.kind == inspect.Parameter.VAR_KEYWORD
+        for param in sig.parameters.values()
+    )
+
+
+def _sanitize_error_ident(value: Any) -> Optional[str]:
+    """Allow only short identifier-like error metadata; never pass prose or secrets."""
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned or not _SAFE_ERR_IDENT_RE.fullmatch(cleaned):
+        return None
+    if cleaned.lower().startswith(_SECRET_PREFIXES):
+        return None
+    return cleaned
+
+
+def _extract_safe_provider_error_meta(exc: Exception) -> Dict[str, Optional[str]]:
+    """Extract sanitized non-sensitive error metadata (type, code, param) from a Groq error."""
+    body = getattr(exc, "body", None)
+    err_obj = body.get("error") if isinstance(body, dict) else None
+    if not isinstance(err_obj, dict):
+        return {"type": None, "code": None, "param": None}
+    return {
+        "type": _sanitize_error_ident(err_obj.get("type")),
+        "code": _sanitize_error_ident(err_obj.get("code")),
+        "param": _sanitize_error_ident(err_obj.get("param")),
+    }
 
 
 class GroqClientConfig(BaseModel):
@@ -244,13 +287,50 @@ class GroqLLMClient(BaseLLMClient):
             # guarantee enough room so message.content is not truncated to empty.
             request_max_tokens = max(effective_max_tokens, _MIN_REASONING_MAX_TOKENS)
 
-        completion = self._invoke_completion(
-            messages=messages,
-            temperature=effective_temperature,
-            max_tokens=request_max_tokens,
-            is_reasoning=is_reasoning,
-            use_json_object=False,
-        )
+        include_reasoning_effort = is_reasoning
+        use_max_completion_tokens = is_reasoning
+
+        try:
+            completion = self._invoke_completion(
+                messages=messages,
+                temperature=effective_temperature,
+                max_tokens=request_max_tokens,
+                is_reasoning=is_reasoning,
+                use_json_object=False,
+                include_reasoning_effort=include_reasoning_effort,
+                use_max_completion_tokens=use_max_completion_tokens,
+            )
+        except LLMResponseError as exc:
+            if (
+                is_reasoning
+                and exc.status_code == 400
+                and exc.provider_error_param in {"reasoning_effort", "max_completion_tokens"}
+            ):
+                if exc.provider_error_param == "reasoning_effort":
+                    include_reasoning_effort = False
+                elif exc.provider_error_param == "max_completion_tokens":
+                    use_max_completion_tokens = False
+                logger.warning(
+                    "Groq rejected optional reasoning parameter '%s'; retrying once without it",
+                    exc.provider_error_param,
+                    extra={
+                        "provider": self.provider,
+                        "model": self.config.model,
+                        "operation": "chat.completions.create",
+                        "rejected_param": exc.provider_error_param,
+                    },
+                )
+                completion = self._invoke_completion(
+                    messages=messages,
+                    temperature=effective_temperature,
+                    max_tokens=request_max_tokens,
+                    is_reasoning=is_reasoning,
+                    use_json_object=False,
+                    include_reasoning_effort=include_reasoning_effort,
+                    use_max_completion_tokens=use_max_completion_tokens,
+                )
+            else:
+                raise
 
         # If a reasoning model exhausted its budget or returned empty content,
         # retry once with low reasoning effort, expanded token budget, and
@@ -278,17 +358,21 @@ class GroqLLMClient(BaseLLMClient):
                     max_tokens=retry_max_tokens,
                     is_reasoning=True,
                     use_json_object=wants_json,
+                    include_reasoning_effort=include_reasoning_effort,
+                    use_max_completion_tokens=use_max_completion_tokens,
                 )
-            except LLMResponseError:
-                if not wants_json:
+            except LLMResponseError as exc:
+                if not wants_json or exc.status_code not in (None, 400, 422):
                     raise
-                # If Groq's json_object validator returned HTTP 400, try once plain.
+                # If Groq's json_object validator returned HTTP 400/422, try once plain.
                 completion = self._invoke_completion(
                     messages=messages,
                     temperature=min(max(effective_temperature, 0.3), 2.0),
                     max_tokens=retry_max_tokens,
                     is_reasoning=True,
                     use_json_object=False,
+                    include_reasoning_effort=include_reasoning_effort,
+                    use_max_completion_tokens=use_max_completion_tokens,
                 )
 
         return self._parse_completion(completion)
@@ -301,15 +385,32 @@ class GroqLLMClient(BaseLLMClient):
         max_tokens: int,
         is_reasoning: bool,
         use_json_object: bool = False,
+        include_reasoning_effort: Optional[bool] = None,
+        use_max_completion_tokens: Optional[bool] = None,
     ) -> Any:
         """Invoke the Groq SDK with structured logging and sanitized error mapping."""
+        create_fn = self._client.chat.completions.create
+        send_max_completion_tokens = (
+            is_reasoning
+            if use_max_completion_tokens is None
+            else use_max_completion_tokens
+        ) and _supports_parameter(create_fn, "max_completion_tokens")
+        send_reasoning_effort = (
+            is_reasoning
+            if include_reasoning_effort is None
+            else include_reasoning_effort
+        ) and _supports_parameter(create_fn, "reasoning_effort")
+
         request_kwargs: Dict[str, Any] = {
             "model": self.config.model,
             "messages": messages,
             "temperature": temperature,
-            "max_tokens": max_tokens,
         }
-        if is_reasoning:
+        if send_max_completion_tokens:
+            request_kwargs["max_completion_tokens"] = max_tokens
+        else:
+            request_kwargs["max_tokens"] = max_tokens
+        if send_reasoning_effort:
             request_kwargs["reasoning_effort"] = "low"
         if use_json_object:
             request_kwargs["response_format"] = {"type": "json_object"}
@@ -467,24 +568,33 @@ class GroqLLMClient(BaseLLMClient):
                         self._sleep(delay)
                     continue
 
+                err_meta = _extract_safe_provider_error_meta(exc)
                 category = (
                     "payload_too_large"
                     if status_code == 413
                     else "provider_outage"
                     if status_code in _TRANSIENT_HTTP_STATUSES
+                    else "invalid_request"
+                    if status_code in _INVALID_REQUEST_HTTP_STATUSES
                     else "api_error"
                 )
                 logger.error(
-                    "Groq API error (%s, status=%s, category=%s)",
+                    "Groq API error (%s, status=%s, category=%s, provider_type=%s, provider_code=%s, provider_param=%s)",
                     type(exc).__name__,
                     status_code,
                     category,
+                    err_meta["type"],
+                    err_meta["code"],
+                    err_meta["param"],
                     extra={
                         "provider": self.provider,
                         "model": self.config.model,
                         "operation": "chat.completions.create",
                         "failure_category": category,
                         "status_code": status_code,
+                        "provider_error_type": err_meta["type"],
+                        "provider_error_code": err_meta["code"],
+                        "provider_error_param": err_meta["param"],
                     },
                 )
                 if status_code == 413:
@@ -493,17 +603,35 @@ class GroqLLMClient(BaseLLMClient):
                         "Please start a new chat or shorten the request.",
                         error_category="payload_too_large",
                         status_code=413,
+                        provider_error_type=err_meta["type"],
+                        provider_error_code=err_meta["code"],
+                        provider_error_param=err_meta["param"],
                     ) from None
                 if status_code in _TRANSIENT_HTTP_STATUSES:
                     raise LLMResponseError(
                         "Groq API returned a temporary server error response. Please retry shortly.",
                         error_category="provider_outage",
                         status_code=status_code,
+                        provider_error_type=err_meta["type"],
+                        provider_error_code=err_meta["code"],
+                        provider_error_param=err_meta["param"],
+                    ) from None
+                if status_code in _INVALID_REQUEST_HTTP_STATUSES:
+                    raise LLMResponseError(
+                        f"Groq API rejected the request with HTTP {status_code}.",
+                        error_category="invalid_request",
+                        status_code=status_code,
+                        provider_error_type=err_meta["type"],
+                        provider_error_code=err_meta["code"],
+                        provider_error_param=err_meta["param"],
                     ) from None
                 raise LLMResponseError(
                     "Groq API returned an unexpected error response.",
                     error_category=category,
                     status_code=status_code,
+                    provider_error_type=err_meta["type"],
+                    provider_error_code=err_meta["code"],
+                    provider_error_param=err_meta["param"],
                 ) from None
             except Exception as exc:
                 logger.exception(
@@ -549,7 +677,8 @@ class GroqLLMClient(BaseLLMClient):
                 },
             )
             raise LLMResponseError(
-                "Groq returned an unexpected response with no completion choices."
+                "Groq returned an unexpected response with no completion choices.",
+                error_category="missing_choices",
             )
 
         first_choice = choices[0]
@@ -569,7 +698,8 @@ class GroqLLMClient(BaseLLMClient):
                 },
             )
             raise LLMResponseError(
-                "Groq returned an empty or non-text completion message."
+                "Groq returned an empty or non-text completion message.",
+                error_category="empty_content",
             )
 
         finish_reason = getattr(first_choice, "finish_reason", None)
@@ -588,7 +718,8 @@ class GroqLLMClient(BaseLLMClient):
                 )
             except (TypeError, ValueError, ValidationError):
                 raise LLMResponseError(
-                    "Groq returned malformed token usage metadata."
+                    "Groq returned malformed token usage metadata.",
+                    error_category="malformed_usage",
                 ) from None
 
         return LLMResponse(

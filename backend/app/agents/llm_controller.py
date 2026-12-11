@@ -777,9 +777,10 @@ class LLMAgentController:
         """Log LLM failure and preserve verified tool results when already collected."""
         successful_observations = [obs for obs in state.observations if obs.success]
         logger.warning(
-            "LLM controller error | iteration=%d | error_code=%s | exc=%s | successful_observations=%d",
+            "LLM controller error | iteration=%d | error_code=%s | classification=%s | exc=%s | successful_observations=%d",
             iteration,
             error_code,
+            state.observability.error_classification,
             type(exc).__name__,
             len(successful_observations),
         )
