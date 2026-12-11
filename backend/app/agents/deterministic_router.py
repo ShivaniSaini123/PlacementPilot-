@@ -19,6 +19,10 @@ from app.agents.followup_handler import (
     _format_profile_summary,
     try_handle_contextual_followup,
 )
+from app.agents.planner import (
+    OVERVIEW_KEYWORDS,
+    is_personal_eligibility_request,
+)
 from app.agents.state import (
     AgentState,
     AgentStatus,
@@ -40,6 +44,22 @@ from app.tools.job_enrichment import enrich_job_dict, extract_technologies
 from app.tools.registry import ToolRegistry
 
 _SAMPLE_DEMO_RE = re.compile(r"\b(sample|demo|demonstration)\b", re.IGNORECASE)
+_SAMPLE_OPPORTUNITY_CONTEXT_RE = re.compile(
+    r"\b(placement|opportunity|overview|drive|demo-swe-2026|apexgrid)\b",
+    re.IGNORECASE,
+)
+_SAMPLE_OVERVIEW_ACTION_RE = re.compile(
+    r"\b(show|view|get|display|tell|what\s+is|describe|overview|details|summary|criteria|rounds|requirements)\b",
+    re.IGNORECASE,
+)
+_THIRD_PERSON_BRANCH_RE = re.compile(
+    r"\b(?:can|are|is|do|does|would)\s+(?:a|an)?\s*[a-z0-9 &/.-]{1,40}\s+students?\b",
+    re.IGNORECASE,
+)
+_FIRST_PERSON_PROFILE_RE = re.compile(
+    r"\b(?:am\s+i|do\s+i|can\s+i|my\s+eligibility|for\s+me)\b",
+    re.IGNORECASE,
+)
 
 # Profile intent
 _PROFILE_QUERY_RE = re.compile(
@@ -207,6 +227,199 @@ def _extract_history_keyword(text: str) -> Optional[str]:
     return None
 
 
+def _route_sample_demo_query(
+    *,
+    text: str,
+    student_profile: Optional[StudentProfile],
+    registry: ToolRegistry,
+    max_iterations: int,
+    started: float,
+) -> Optional[AgentState]:
+    """Deterministically execute sample/demo overview or 2-step eligibility pipeline."""
+    if not _SAMPLE_OPPORTUNITY_CONTEXT_RE.search(text):
+        return None
+
+    lower = text.lower()
+    asks_eligibility = is_personal_eligibility_request(text)
+    asks_overview = bool(
+        _SAMPLE_OVERVIEW_ACTION_RE.search(text)
+        or any(kw in lower for kw in OVERVIEW_KEYWORDS)
+    )
+
+    if not asks_eligibility and not asks_overview:
+        return None
+    if not registry.has("get_placement_overview"):
+        return None
+
+    if asks_eligibility:
+        if not registry.has("check_eligibility"):
+            return None
+        if student_profile is None:
+            state = AgentState(
+                goal=text,
+                student_profile=None,
+                max_iterations=max_iterations,
+                status=AgentStatus.FAILED,
+                iteration_count=1,
+                error_code="STUDENT_PROFILE_REQUIRED",
+                errors=["Cannot evaluate eligibility without a validated student_profile."],
+                final_response=(
+                    "A student profile (CGPA, branch, and active backlogs) is required to "
+                    "evaluate placement eligibility."
+                ),
+            )
+            return _attach_obs(state, started=started, intent="sample_eligibility_check")
+
+        state = AgentState(
+            goal=text,
+            student_profile=student_profile,
+            max_iterations=max_iterations,
+            status=AgentStatus.RUNNING,
+        )
+        executor = StepExecutor(registry)
+
+        # Step 1: Retrieve sample placement overview & verified demo criteria
+        step1 = PlanStep(
+            step_id=1,
+            tool_name="get_placement_overview",
+            tool_arguments={"opportunity_id": "demo-swe-2026"},
+            purpose="Retrieve the sample placement opportunity overview and criteria.",
+        )
+        state.plan.append(step1)
+        trace1, obs1 = executor.execute_step(step1)
+        trace1.iteration = 1
+        trace1.decision_action = "call_tool"
+        state.execution_trace.append(trace1)
+        state.observations.append(obs1)
+        state.iteration_count = 1
+        if not obs1.success:
+            err_msg = obs1.error or "Failed to retrieve sample placement overview."
+            state.status = AgentStatus.FAILED
+            state.error_code = "TOOL_FAILURE"
+            state.errors.append(err_msg)
+            state.final_response = err_msg
+            return _attach_obs(state, started=started, intent="sample_eligibility_check")
+        state.current_step_index = 1
+
+        criteria = obs1.data.get("eligibility_criteria")
+        if not isinstance(criteria, dict):
+            state.status = AgentStatus.FAILED
+            state.error_code = "PLACEMENT_OVERVIEW_REQUIRED"
+            state.errors.append("Sample placement overview is missing eligibility_criteria.")
+            state.final_response = "Placement opportunity criteria must be retrieved before evaluating eligibility."
+            return _attach_obs(state, started=started, intent="sample_eligibility_check")
+
+        override_branch = (
+            extract_branch_from_query(text)
+            if not _FIRST_PERSON_PROFILE_RE.search(text)
+            and _THIRD_PERSON_BRANCH_RE.search(text)
+            else None
+        )
+        source_label = (
+            f"{obs1.data.get('company_name', 'Sample Opportunity')} "
+            f"(Demo ID: {obs1.data.get('opportunity_id', 'demo-swe-2026')})"
+        )
+        elig_args: Dict[str, Any] = {
+            "student_cgpa": student_profile.cgpa,
+            "required_min_cgpa": criteria["min_cgpa"],
+            "student_branch": override_branch or student_profile.branch,
+            "eligible_branches": list(criteria["eligible_branches"]),
+            "active_backlogs": student_profile.active_backlogs,
+            "max_allowed_backlogs": criteria.get("max_active_backlogs", 0),
+            "criteria_source": source_label,
+        }
+        if student_profile.degree is not None:
+            elig_args["student_degree"] = student_profile.degree
+        if student_profile.graduation_year is not None:
+            elig_args["student_graduation_year"] = student_profile.graduation_year
+
+        # Step 2: Run deterministic eligibility evaluation against retrieved criteria
+        step2 = PlanStep(
+            step_id=2,
+            tool_name="check_eligibility",
+            tool_arguments=elig_args,
+            purpose="Evaluate the student profile against the sample opportunity criteria.",
+        )
+        state.plan.append(step2)
+        trace2, obs2 = executor.execute_step(step2)
+        trace2.iteration = 2
+        trace2.decision_action = "call_tool"
+        state.execution_trace.append(trace2)
+        state.observations.append(obs2)
+        state.iteration_count = 2
+        if not obs2.success:
+            err_msg = obs2.error or "Failed to evaluate eligibility."
+            state.status = AgentStatus.FAILED
+            state.error_code = "TOOL_FAILURE"
+            state.errors.append(err_msg)
+            state.final_response = err_msg
+            return _attach_obs(state, started=started, intent="sample_eligibility_check")
+        state.current_step_index = 2
+
+        elig_data = obs2.data or {}
+        is_eligible = elig_data.get("eligible")
+        verdict_label = (
+            "Eligible"
+            if is_eligible is True
+            else "Not Eligible"
+            if is_eligible is False
+            else "Unknown"
+        )
+        company_name = obs1.data.get("company_name", "ApexGrid Systems (Sample Demo)")
+        role_name = obs1.data.get("role", "Graduate Software Engineer")
+        lines = [
+            f"Sample Demo Opportunity: {company_name} — {role_name}",
+            f"Eligibility Verdict: {verdict_label}",
+            f"Criteria: Min CGPA {criteria['min_cgpa']} | Branches: {', '.join(criteria['eligible_branches'])} | Max active backlogs: {criteria.get('max_active_backlogs', 0)}",
+        ]
+        summary = elig_data.get("summary")
+        if summary:
+            lines.append(str(summary))
+        reasons = elig_data.get("rejection_reasons") or []
+        if reasons:
+            lines.append("Reasons:")
+            for reason in reasons:
+                lines.append(f"• {reason}")
+        lines.append("Note: Demonstration sample placement data only — not a live campus notice.")
+
+        state.status = AgentStatus.COMPLETED
+        state.final_response = "\n".join(lines)
+        return _attach_obs(state, started=started, intent="sample_eligibility_check")
+
+    # Overview-only sample placement query
+    state, obs = _run_single_tool(
+        goal=text,
+        student_profile=student_profile,
+        max_iterations=max_iterations,
+        registry=registry,
+        tool_name="get_placement_overview",
+        tool_args={"opportunity_id": "demo-swe-2026"},
+        purpose="Retrieve the sample placement opportunity overview.",
+    )
+    if not obs.success:
+        err_msg = obs.error or "Failed to retrieve sample placement overview."
+        state.status = AgentStatus.FAILED
+        state.error_code = "TOOL_FAILURE"
+        state.errors.append(err_msg)
+        state.final_response = err_msg
+        return _attach_obs(state, started=started, intent="sample_overview")
+
+    data = obs.data or {}
+    criteria = data.get("eligibility_criteria") or {}
+    rounds = data.get("selection_rounds") or []
+    lines = [
+        f"Sample Demo Opportunity: {data.get('company_name', 'ApexGrid Systems (Sample Demo)')} — {data.get('role', 'Graduate Software Engineer')}",
+        f"• Location: {data.get('location', 'Not specified')} | CTC: {data.get('ctc_lpa', 'N/A')} LPA | Deadline: {data.get('application_deadline', 'Not specified')}",
+        f"• Eligibility Criteria: Min CGPA {criteria.get('min_cgpa', 'N/A')} | Branches: {', '.join(criteria.get('eligible_branches') or [])} | Max active backlogs: {criteria.get('max_active_backlogs', 0)}",
+    ]
+    if rounds:
+        lines.append(f"• Selection Rounds: {', '.join(rounds)}")
+    lines.append("Note: Demonstration sample placement data only — not a live campus notice.")
+    state.status = AgentStatus.COMPLETED
+    state.final_response = "\n".join(lines)
+    return _attach_obs(state, started=started, intent="sample_overview")
+
+
 def try_route_deterministically(
     *,
     message: str,
@@ -232,10 +445,21 @@ def try_route_deterministically(
         with 0 LLM calls.
     """
     text = message.strip()
-    if not text or _SAMPLE_DEMO_RE.search(text):
+    if not text:
         return None
 
     started = time.perf_counter()
+
+    if _SAMPLE_DEMO_RE.search(text):
+        if route_basic_db_reads:
+            return _route_sample_demo_query(
+                text=text,
+                student_profile=student_profile,
+                registry=registry,
+                max_iterations=max_iterations,
+                started=started,
+            )
+        return None
     recent_jobs: List[Dict[str, Any]] = []
     retrieved_at: Optional[str] = None
     if prior_context and isinstance(prior_context.get("recent_jobs"), list):

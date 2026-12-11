@@ -520,3 +520,80 @@ def test_chat_short_question_succeeds_with_compact_prompt_and_distinct_provider_
             assert run_detail["observability"]["error_classification"] == expected_classification
         finally:
             app.dependency_overrides.pop(get_chat_llm_client, None)
+
+
+def test_sample_placement_eligibility_fresh_multiturn_and_missing_profile(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sample opportunity eligibility works deterministically in fresh & multi-turn chats and requires a profile."""
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    get_settings.cache_clear()
+    try:
+        # 1. Missing student profile -> STUDENT_PROFILE_REQUIRED (never PLACEMENT_OVERVIEW_REQUIRED)
+        missing_resp = client.post(
+            "/api/chat",
+            json={"message": "Check whether I am eligible for the sample placement opportunity"},
+        )
+        assert missing_resp.status_code == 200
+        missing_body = missing_resp.json()
+        assert missing_body["status"] == "failed"
+        assert missing_body["error_code"] == "STUDENT_PROFILE_REQUIRED"
+        assert "student profile" in missing_body["reply"].lower()
+
+        # Save a valid student profile
+        put_resp = client.put(
+            "/api/profile",
+            json={
+                "full_name": "Shivani",
+                "cgpa": 8.29,
+                "branch": "EE",
+                "degree": "B.Tech",
+                "graduation_year": 2027,
+                "active_backlogs": 0,
+            },
+        )
+        assert put_resp.status_code == 200
+
+        # 2. Fresh chat sample eligibility -> 2-step deterministic pipeline succeeds
+        fresh_resp = client.post(
+            "/api/chat",
+            json={"message": "Check whether I am eligible for the sample placement opportunity"},
+        )
+        assert fresh_resp.status_code == 200
+        fresh_body = fresh_resp.json()
+        assert fresh_body["status"] == "completed"
+        assert fresh_body["error_code"] is None
+        assert fresh_body["tools_used"] == ["get_placement_overview", "check_eligibility"]
+        assert fresh_body["eligibility"] is not None
+        assert fresh_body["eligibility"]["eligible"] is True
+        assert "ApexGrid Systems" in fresh_body["reply"]
+
+        # 3. Multi-turn chat: overview first, then eligibility check in the same conversation
+        turn1_resp = client.post(
+            "/api/chat",
+            json={"message": "Show me the sample placement opportunity overview"},
+        )
+        assert turn1_resp.status_code == 200
+        turn1_body = turn1_resp.json()
+        assert turn1_body["status"] == "completed"
+        assert turn1_body["tools_used"] == ["get_placement_overview"]
+        assert "ApexGrid Systems" in turn1_body["reply"]
+        conv_id = turn1_body["conversation_id"]
+
+        turn2_resp = client.post(
+            "/api/chat",
+            json={
+                "conversation_id": conv_id,
+                "message": "Check whether I am eligible for the sample placement opportunity",
+            },
+        )
+        assert turn2_resp.status_code == 200
+        turn2_body = turn2_resp.json()
+        assert turn2_body["conversation_id"] == conv_id
+        assert turn2_body["status"] == "completed"
+        assert turn2_body["error_code"] is None
+        assert turn2_body["tools_used"] == ["get_placement_overview", "check_eligibility"]
+        assert turn2_body["eligibility"] is not None
+        assert turn2_body["eligibility"]["eligible"] is True
+    finally:
+        get_settings.cache_clear()
