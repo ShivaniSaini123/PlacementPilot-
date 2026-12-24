@@ -98,6 +98,26 @@ BRANCH_ALIASES: Dict[str, str] = {
     "production engineering": "production engineering",
     "mining engineering": "mining engineering",
     "textile engineering": "textile engineering",
+    "robotics": "robotics engineering",
+    "robotics engineering": "robotics engineering",
+    "robotics and automation": "robotics engineering",
+    "robotics and automation engineering": "robotics engineering",
+    "mechatronics": "mechatronics engineering",
+    "mechatronics engineering": "mechatronics engineering",
+    "automobile engineering": "automobile engineering",
+    "automotive engineering": "automobile engineering",
+    "marine engineering": "marine engineering",
+    "petroleum engineering": "petroleum engineering",
+    "environmental engineering": "environmental engineering",
+    "agricultural engineering": "agricultural engineering",
+    "polymer engineering": "polymer engineering",
+    "ceramic engineering": "ceramic engineering",
+    "food technology": "food technology",
+    "nanotechnology": "nanotechnology",
+    "ec": "electronics and communication",
+    "electronics": "electronics and communication",
+    "electronics engineering": "electronics and communication",
+    "cs and e": "computer science",
     # Non-engineering disciplines
     "mca": "mca",
     "bca": "bca",
@@ -107,6 +127,37 @@ BRANCH_ALIASES: Dict[str, str] = {
     "b.sc": "bsc",
     "msc": "msc",
     "m.sc": "msc",
+    "bcom": "bcom",
+    "b.com": "bcom",
+    "mcom": "mcom",
+    "m.com": "mcom",
+    "ba": "ba",
+    "b.a.": "ba",
+    "ma": "ma",
+    "m.a.": "ma",
+    "commerce": "commerce",
+    "arts": "arts",
+    "humanities": "humanities",
+    "economics": "economics",
+    "finance": "finance",
+    "accounting": "accounting",
+    "management": "management",
+    "law": "law",
+    "llb": "llb",
+    "mbbs": "mbbs",
+    "pharmacy": "pharmacy",
+    "b.pharm": "pharmacy",
+    "bpharm": "pharmacy",
+    "mpharm": "pharmacy",
+    "m.pharm": "pharmacy",
+    "physics": "physics",
+    "chemistry": "chemistry",
+    "mathematics": "mathematics",
+    "biology": "biology",
+    "english": "english",
+    "history": "history",
+    "journalism": "journalism",
+    "psychology": "psychology",
 }
 
 CIRCUITAL_BRANCHES: FrozenSet[str] = frozenset(
@@ -136,10 +187,75 @@ NON_CIRCUITAL_BRANCHES: FrozenSet[str] = frozenset(
         "production engineering",
         "mining engineering",
         "textile engineering",
+        "robotics engineering",
+        "mechatronics engineering",
+        "automobile engineering",
+        "marine engineering",
+        "petroleum engineering",
+        "environmental engineering",
+        "agricultural engineering",
+        "polymer engineering",
+        "ceramic engineering",
+        "food technology",
+        "nanotechnology",
     }
 )
 
 ALL_ENGINEERING_BRANCHES: FrozenSet[str] = CIRCUITAL_BRANCHES | NON_CIRCUITAL_BRANCHES
+
+NON_ENGINEERING_BRANCHES: FrozenSet[str] = frozenset(
+    {
+        "mca",
+        "bca",
+        "mba",
+        "bba",
+        "bsc",
+        "msc",
+        "bcom",
+        "mcom",
+        "ba",
+        "ma",
+        "commerce",
+        "arts",
+        "humanities",
+        "economics",
+        "finance",
+        "accounting",
+        "management",
+        "law",
+        "llb",
+        "mbbs",
+        "pharmacy",
+        "physics",
+        "chemistry",
+        "mathematics",
+        "biology",
+        "english",
+        "history",
+        "journalism",
+        "psychology",
+    }
+)
+
+NON_ENGINEERING_DEGREES: FrozenSet[str] = frozenset(
+    {
+        "mca",
+        "bca",
+        "mba",
+        "bba",
+        "b.sc",
+        "m.sc",
+        "b.com",
+        "m.com",
+        "b.a.",
+        "m.a.",
+        "diploma",
+        "llb",
+        "mbbs",
+        "b.pharm",
+        "m.pharm",
+    }
+)
 
 _ALL_ENG_TOKENS = frozenset(
     {
@@ -173,24 +289,90 @@ _NON_CIRCUITAL_TOKENS = frozenset(
 _DEGREE_ALIASES: Dict[str, str] = {
     "btech": "b.tech",
     "b.tech": "b.tech",
+    "b.tech.": "b.tech",
     "b tech": "b.tech",
+    "bachelor of technology": "b.tech",
+    "bachelors of technology": "b.tech",
     "be": "b.e.",
     "b.e": "b.e.",
     "b.e.": "b.e.",
     "b e": "b.e.",
+    "bachelor of engineering": "b.e.",
+    "bachelors of engineering": "b.e.",
     "mtech": "m.tech",
     "m.tech": "m.tech",
+    "m.tech.": "m.tech",
     "m tech": "m.tech",
+    "master of technology": "m.tech",
+    "masters of technology": "m.tech",
     "me": "m.e.",
+    "m.e": "m.e.",
     "m.e.": "m.e.",
+    "m e": "m.e.",
+    "master of engineering": "m.e.",
+    "masters of engineering": "m.e.",
     "mca": "mca",
+    "master of computer applications": "mca",
     "bca": "bca",
+    "bachelor of computer applications": "bca",
     "bsc": "b.sc",
     "b.sc": "b.sc",
+    "b.sc.": "b.sc",
+    "b sc": "b.sc",
+    "bachelor of science": "b.sc",
     "msc": "m.sc",
     "m.sc": "m.sc",
+    "m.sc.": "m.sc",
+    "m sc": "m.sc",
+    "master of science": "m.sc",
+    "mba": "mba",
+    "master of business administration": "mba",
+    "bba": "bba",
+    "bachelor of business administration": "bba",
+    "bcom": "b.com",
+    "b.com": "b.com",
+    "b.com.": "b.com",
+    "bachelor of commerce": "b.com",
+    "mcom": "m.com",
+    "m.com": "m.com",
+    "m.com.": "m.com",
+    "master of commerce": "m.com",
+    "ba": "b.a.",
+    "b.a": "b.a.",
+    "b.a.": "b.a.",
+    "bachelor of arts": "b.a.",
+    "ma": "m.a.",
+    "m.a": "m.a.",
+    "m.a.": "m.a.",
+    "master of arts": "m.a.",
+    "diploma": "diploma",
+    "diploma in engineering": "diploma",
+    "polytechnic diploma": "diploma",
+    "llb": "llb",
+    "mbbs": "mbbs",
+    "bpharm": "b.pharm",
+    "b.pharm": "b.pharm",
+    "mpharm": "m.pharm",
+    "m.pharm": "m.pharm",
     "dual degree": "dual degree",
+    "b.tech + m.tech": "dual degree",
+    "integrated m.tech": "dual degree",
 }
+
+_EQUIVALENT_DEGREE_GROUPS: Tuple[FrozenSet[str], ...] = (
+    frozenset({"b.tech", "b.e."}),
+    frozenset({"m.tech", "m.e."}),
+)
+
+_GRADING_SCALE_RE = re.compile(
+    r"^(?:out\s+of\s+|/)?(\d+(?:\.\d+)?)(?:\s*[- ]?points?)?(?:\s+scale)?(?:\s*(?:cgpa|cpi|gpa))?$",
+    re.IGNORECASE,
+)
+_AMBIGUOUS_SCALE_TOKENS = frozenset(
+    {"unknown", "not specified", "unspecified", "none", "n/a", "ambiguous", "conflicting"}
+)
+_PERCENTAGE_SCALE_TOKENS = frozenset({"%", "percentage", "percent", "100%"})
+_DEGREE_HONS_SUFFIX_RE = re.compile(r"\s*\(\s*hon(?:ou)?rs?\s*\)|\s*\(\s*hons\.?\s*\)", re.IGNORECASE)
 
 _QUERY_BRANCH_PATTERNS: Tuple[Tuple[re.Pattern, str], ...] = (
     (re.compile(r"\b(?:computer\s+science(?:\s+and\s+engineering)?|cse)\b", re.IGNORECASE), "Computer Science"),
@@ -215,14 +397,67 @@ _QUERY_BRANCH_PATTERNS: Tuple[Tuple[re.Pattern, str], ...] = (
 
 def normalize_branch_name(branch: str) -> str:
     """Normalize whitespace, punctuation, and case, then resolve known branch aliases."""
-    cleaned = " ".join(branch.strip().lower().replace("-", " ").split())
-    return BRANCH_ALIASES.get(cleaned, cleaned)
+    raw = branch.strip().lower()
+    if raw in BRANCH_ALIASES:
+        return BRANCH_ALIASES[raw]
+    cleaned = raw.replace("-", " ").replace("_", " ").replace("/", " ")
+    cleaned = " ".join(cleaned.split())
+    if cleaned in BRANCH_ALIASES:
+        return BRANCH_ALIASES[cleaned]
+    cleaned_amp = re.sub(r"\s*&\s*", " and ", cleaned)
+    cleaned_amp = " ".join(cleaned_amp.split())
+    return BRANCH_ALIASES.get(cleaned_amp, BRANCH_ALIASES.get(cleaned, cleaned))
 
 
 def normalize_degree_name(degree: str) -> str:
-    """Normalize academic degree strings such as B.Tech / BTech / B.E."""
-    cleaned = " ".join(degree.strip().lower().split())
+    """Normalize academic degree strings such as B.Tech / Bachelor of Technology / B.E."""
+    cleaned = _DEGREE_HONS_SUFFIX_RE.sub("", degree or "")
+    cleaned = " ".join(cleaned.strip().lower().split())
     return _DEGREE_ALIASES.get(cleaned, cleaned)
+
+
+def is_degree_eligible(student_degree: str, eligible_degrees: Sequence[str]) -> Tuple[bool, bool]:
+    """Check whether a student's degree matches eligible degrees (exact or B.E./B.Tech, M.E./M.Tech equivalent).
+
+    Returns (matched, via_equivalence).
+    """
+    norm_student = normalize_degree_name(student_degree)
+    norm_allowed = {normalize_degree_name(d) for d in eligible_degrees if d and d.strip()}
+    if norm_student in norm_allowed:
+        return True, False
+    for group in _EQUIVALENT_DEGREE_GROUPS:
+        if norm_student in group and (norm_allowed & group):
+            return True, True
+    return False, False
+
+
+def normalize_grading_scale(scale: Any) -> Tuple[Optional[str], str]:
+    """Normalize grading scale representations without converting between distinct scales.
+
+    Returns (canonical_scale_or_none, original_display_label).
+    Examples:
+    - 10, 10.0, "10", "10.0", "10-point", "out of 10" -> ("10.0", raw)
+    - 4, 4.0, "4", "4.0", "4-point scale" -> ("4.0", raw)
+    - None, "", "unknown", "ambiguous", "conflicting" -> (None, raw)
+    """
+    if scale is None:
+        return None, "not specified"
+    raw = str(scale).strip()
+    if not raw or raw.lower() in _AMBIGUOUS_SCALE_TOKENS:
+        return None, raw or "not specified"
+    lower = raw.lower()
+    if lower in _PERCENTAGE_SCALE_TOKENS:
+        return "100.0", raw
+    match = _GRADING_SCALE_RE.fullmatch(raw)
+    if match:
+        try:
+            val = float(match.group(1))
+        except ValueError:
+            return None, raw
+        if val > 0:
+            canonical = f"{val:.1f}" if val == int(val) else f"{val:g}"
+            return canonical, raw
+    return None, raw
 
 
 def extract_branch_from_query(text: str) -> Optional[str]:
@@ -241,6 +476,7 @@ def evaluate_branch_rule(
     all_engineering_branches: bool = False,
     circuital_only: bool = False,
     non_circuital_allowed: Optional[bool] = None,
+    student_degree: Optional[str] = None,
 ) -> Tuple[Optional[bool], str, str]:
     """Evaluate branch eligibility with full transparency.
 
@@ -331,6 +567,14 @@ def evaluate_branch_rule(
 
     # Rule 5: All engineering branches match
     if has_all_eng:
+        norm_deg = normalize_degree_name(student_degree) if (student_degree and student_degree.strip()) else ""
+        if norm_student in NON_ENGINEERING_BRANCHES or (norm_deg and norm_deg in NON_ENGINEERING_DEGREES):
+            deg_note = f" / {student_degree.strip()}" if (student_degree and student_degree.strip()) else ""
+            return (
+                False,
+                required_display,
+                f"Student branch/degree ('{cleaned_student}'{deg_note}) is a non-engineering discipline and is not eligible under {required_display}.",
+            )
         if norm_student in ALL_ENGINEERING_BRANCHES:
             return (
                 True,
@@ -338,9 +582,9 @@ def evaluate_branch_rule(
                 f"Student branch '{cleaned_student}' is accepted under All Engineering Branches.",
             )
         return (
-            False,
+            None,
             required_display,
-            f"Student branch '{cleaned_student}' is not recognized as an eligible engineering branch ({required_display}).",
+            f"Needs clarification: Student branch '{cleaned_student}' is not in the recognized engineering or non-engineering branch registry; manual verification is required for {required_display}.",
         )
 
     # Otherwise not in allowed set
@@ -361,7 +605,7 @@ def evaluate_comprehensive_eligibility(
     *,
     student_branch: str,
     student_cgpa: Optional[float] = None,
-    student_grading_scale: str = "10.0",
+    student_grading_scale: Optional[Any] = "10.0",
     student_percentage: Optional[float] = None,
     active_backlogs: Optional[int] = None,
     student_historical_backlogs: Optional[int] = None,
@@ -372,7 +616,7 @@ def evaluate_comprehensive_eligibility(
     student_graduation_year: Optional[int] = None,
     student_experience_years: Optional[float] = None,
     required_min_cgpa: Optional[float] = None,
-    required_grading_scale: Optional[str] = None,
+    required_grading_scale: Optional[Any] = None,
     required_min_percentage: Optional[float] = None,
     eligible_branches: Optional[Sequence[str]] = None,
     excluded_branches: Optional[Sequence[str]] = None,
@@ -402,33 +646,60 @@ def evaluate_comprehensive_eligibility(
     missing_information: List[str] = []
     unconfirmed_conditions: List[str] = []
 
-    norm_student_scale = (student_grading_scale or "10.0").strip().lower()
-    norm_req_scale = (required_grading_scale or "10.0").strip().lower()
+    canon_stu_scale, raw_stu_scale = normalize_grading_scale(student_grading_scale)
+    canon_req_scale, raw_req_scale = (
+        normalize_grading_scale(required_grading_scale)
+        if required_grading_scale is not None
+        else (None, "not specified")
+    )
 
-    # 1. CGPA / CPI (only compare directly on matching grading scale)
+    # 1. CGPA / CPI (only compare directly on matching canonical grading scale)
     if required_min_cgpa is not None:
         if student_cgpa is None:
+            req_scale_label = raw_req_scale if required_grading_scale is not None else "unspecified"
             missing_information.append(
-                f"Needs profile update: Student CGPA/CPI is missing (required: >= {required_min_cgpa:.2f} on {norm_req_scale} scale)."
+                f"Needs profile update: Student CGPA/CPI is missing (required: >= {required_min_cgpa:.2f} on {req_scale_label} scale)."
             )
-        elif norm_student_scale != norm_req_scale:
+        elif canon_stu_scale is None:
             missing_information.append(
-                f"Needs clarification: Opportunity specifies CGPA/CPI >= {required_min_cgpa:.2f} on {norm_req_scale} scale, "
-                f"while student profile uses {norm_student_scale} scale (scales are not converted automatically)."
+                f"Needs clarification: Student grading scale is missing or ambiguous ('{raw_stu_scale}'); "
+                f"cannot safely compare student CGPA {student_cgpa:.2f} against required >= {required_min_cgpa:.2f}."
+            )
+        elif required_grading_scale is not None and canon_req_scale is None:
+            missing_information.append(
+                f"Needs clarification: Opportunity grading scale is missing or ambiguous ('{raw_req_scale}'); "
+                f"cannot safely compare student CGPA {student_cgpa:.2f} ({raw_stu_scale} scale) against required >= {required_min_cgpa:.2f}."
+            )
+        elif required_grading_scale is None and required_min_cgpa <= 4.0:
+            missing_information.append(
+                f"Needs clarification: Opportunity specifies CGPA/CPI >= {required_min_cgpa:.2f} without a grading scale "
+                f"(ambiguous between 4.0 and 10.0 scales); student CGPA is {student_cgpa:.2f} ({raw_stu_scale} scale)."
+            )
+        elif required_grading_scale is None and canon_stu_scale != "10.0":
+            missing_information.append(
+                f"Needs clarification: Opportunity specifies CGPA/CPI >= {required_min_cgpa:.2f} "
+                f"(without an explicit grading scale), while student profile uses {raw_stu_scale} scale "
+                "(scales are not converted automatically)."
+            )
+        elif required_grading_scale is not None and canon_stu_scale != canon_req_scale:
+            missing_information.append(
+                f"Needs clarification: Opportunity specifies CGPA/CPI >= {required_min_cgpa:.2f} on {raw_req_scale} scale, "
+                f"while student profile uses {student_cgpa:.2f} on {raw_stu_scale} scale (scales are not converted automatically)."
             )
         else:
+            effective_req_scale_label = raw_req_scale if required_grading_scale is not None else "10.0"
             passed = student_cgpa >= required_min_cgpa
             expl = (
-                f"Student CGPA/CPI ({student_cgpa:.2f}) meets or exceeds the minimum required ({required_min_cgpa:.2f})."
+                f"Student CGPA/CPI ({student_cgpa:.2f} on {raw_stu_scale} scale) meets or exceeds the minimum required ({required_min_cgpa:.2f} on {effective_req_scale_label} scale)."
                 if passed
-                else f"Required CGPA {required_min_cgpa:.2f}, student's CGPA {student_cgpa:.2f}."
+                else f"Required CGPA {required_min_cgpa:.2f} ({effective_req_scale_label} scale), student's CGPA {student_cgpa:.2f} ({raw_stu_scale} scale)."
             )
             checked_conditions.append(
                 {
                     "rule": "minimum_cgpa",
                     "passed": passed,
-                    "student_value": f"{student_cgpa:.2f} ({norm_student_scale} scale)",
-                    "required_value": f">= {required_min_cgpa:.2f} ({norm_req_scale} scale)",
+                    "student_value": f"{student_cgpa:.2f} ({raw_stu_scale} scale)",
+                    "required_value": f">= {required_min_cgpa:.2f} ({effective_req_scale_label} scale)",
                     "explanation": expl,
                 }
             )
@@ -469,6 +740,7 @@ def evaluate_comprehensive_eligibility(
         all_engineering_branches=all_engineering_branches,
         circuital_only=circuital_only,
         non_circuital_allowed=non_circuital_allowed,
+        student_degree=student_degree,
     )
     if branch_passed is None:
         missing_information.append(branch_expl)
@@ -519,14 +791,19 @@ def evaluate_comprehensive_eligibility(
             )
         else:
             cleaned_deg = " ".join(student_degree.strip().split())
-            norm_student_deg = normalize_degree_name(cleaned_deg)
-            norm_allowed_degs = {normalize_degree_name(d) for d in eligible_degrees}
-            passed = norm_student_deg in norm_allowed_degs
-            expl = (
-                f"Student degree '{cleaned_deg}' is included in eligible degrees ({req_deg_text})."
-                if passed
-                else f"Student degree '{cleaned_deg}' is not in eligible degrees ({req_deg_text})."
-            )
+            passed, via_equiv = is_degree_eligible(cleaned_deg, eligible_degrees)
+            if passed and via_equiv:
+                expl = (
+                    f"Student degree '{cleaned_deg}' is accepted as equivalent to eligible degrees ({req_deg_text})."
+                )
+            elif passed:
+                expl = (
+                    f"Student degree '{cleaned_deg}' is included in eligible degrees ({req_deg_text})."
+                )
+            else:
+                expl = (
+                    f"Student degree '{cleaned_deg}' is not in eligible degrees ({req_deg_text})."
+                )
             checked_conditions.append(
                 {
                     "rule": "eligible_degree",

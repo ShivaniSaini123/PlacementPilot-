@@ -3,6 +3,7 @@ Eligibility, Deterministic Notice Q&A, Personalized Action Plans, and Applicatio
 """
 
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import List
 
 import fitz  # PyMuPDF
@@ -15,6 +16,7 @@ from app.main import app
 from app.services.notice_extractor import (
     NoticeProcessingError,
     extract_pdf_document,
+    extract_text_document,
     parse_notice_pages,
 )
 
@@ -499,3 +501,233 @@ def test_notice_qa_answers_criteria_and_requirements_deterministically_without_g
         assert "CSE" in req_body["reply"] or "Electrical" in req_body["reply"]
     finally:
         get_settings.cache_clear()
+
+
+# ---------------------------------------------------------------------------
+# 3. Batch 1 Regression Tests: Extraction Accuracy & Two-Column PDF Layout
+# ---------------------------------------------------------------------------
+
+
+def _parse_text(text: str, *, filename: str = "notice.txt"):
+    doc = extract_text_document(text, filename=filename)
+    return parse_notice_pages(doc["pages"], filename=filename)
+
+
+def test_cgpa_multiword_labels_and_scale_extraction() -> None:
+    cases = [
+        ("Company: Northstar\nMinimum CGPA requirement: 7.00", 7.0, "10.0"),
+        ("Company: Northstar\nCGPA cutoff: 7.00", 7.0, "10.0"),
+        ("Company: Northstar\nMinimum CGPA (10-point scale): 7.00", 7.0, "10.0"),
+        ("Company: Northstar\nMinimum CGPA: >= 7.00", 7.0, "10.0"),
+        ("Company: Northstar\nCandidates must have 7.00 CGPA", 7.0, "10.0"),
+        ("Company: Northstar\nMinimum CGPA: 3.2 out of 4.0", 3.2, "4.0"),
+    ]
+    for text, expected_val, expected_scale in cases:
+        parsed = _parse_text(text)
+        cgpa = parsed["structured_data"]["eligibility"]["cgpa_cutoff"]
+        scale = parsed["structured_data"]["eligibility"]["cgpa_scale"]
+        assert cgpa["value"] == expected_val, f"Failed for: {text!r} -> {cgpa}"
+        assert scale["value"] == expected_scale, f"Scale failed for: {text!r} -> {scale}"
+        assert cgpa["status"] == "Unverified"
+        assert cgpa["source_text"]
+        assert cgpa["page"] == 1
+        assert cgpa["paragraph"] is not None
+        assert cgpa["confidence"] > 0.0
+
+    # Never fabricate missing CGPA
+    missing = _parse_text("Company: Northstar\nMinimum CGPA: Not specified")
+    cgpa_missing = missing["structured_data"]["eligibility"]["cgpa_cutoff"]
+    assert cgpa_missing["value"] is None
+    assert cgpa_missing["status"] == "Missing"
+
+
+def test_stipend_extraction_ignores_duration_and_graduation_year_digits() -> None:
+    # Intervening duration digit must not mask the stipend
+    p_dur = _parse_text("Company: Northstar\nStipend (6 months): ₹30,000/month")
+    assert p_dur["structured_data"]["compensation"]["monthly_stipend_inr"]["value"] == 30000
+
+    # Intervening graduation year must NEVER be captured as stipend
+    p_year = _parse_text("Company: Northstar\nStipend for 2027 batch: ₹30,000")
+    assert p_year["structured_data"]["compensation"]["monthly_stipend_inr"]["value"] == 30000
+
+    # When no amount is disclosed, batch year MUST NOT corrupt stipend
+    p_tbd = _parse_text("Company: Northstar\nStipend for 2027 batch: To be disclosed")
+    st_tbd = p_tbd["structured_data"]["compensation"]["monthly_stipend_inr"]
+    assert st_tbd["value"] is None
+    assert st_tbd["status"] == "Missing"
+
+    # Allowance label without 'intern' or 'stipend' keyword
+    p_allow = _parse_text("Company: Northstar\nMonthly training allowance: ₹30,000 per month")
+    assert p_allow["structured_data"]["compensation"]["monthly_stipend_inr"]["value"] == 30000
+
+    # Spelled-out long gap
+    p_long = _parse_text(
+        "Company: Northstar\nInternship stipend during the six-month training period: INR 30,000 per month"
+    )
+    assert p_long["structured_data"]["compensation"]["monthly_stipend_inr"]["value"] == 30000
+
+    # Annual CTC must NOT populate monthly stipend
+    p_ctc = _parse_text("Company: Northstar\nAnnual CTC: ₹12 LPA")
+    assert p_ctc["structured_data"]["compensation"]["monthly_stipend_inr"]["value"] is None
+    assert p_ctc["structured_data"]["compensation"]["annual_ctc_lpa"]["value"] == 12.0
+
+
+def test_same_paragraph_conflicting_ctc_vs_base_salary() -> None:
+    p_conflict = _parse_text(
+        "Company: Northstar\nCompensation: Annual CTC is 10 LPA (revised to 10.5 LPA after confirmation)."
+    )
+    ctc_field = p_conflict["structured_data"]["compensation"]["annual_ctc_lpa"]
+    assert ctc_field["status"] == "Conflicting"
+    conflict_entries = [c for c in p_conflict["conflicts"] if c["field"] == "compensation.annual_ctc_lpa"]
+    assert len(conflict_entries) == 1
+    found_vals = {s["value"] for s in conflict_entries[0]["sources"]}
+    assert found_vals == {10.0, 10.5}
+
+    # Base salary in the same paragraph must stay distinct (no false CTC conflict)
+    p_base = _parse_text("Company: Northstar\nAnnual CTC: 16 LPA (Base Salary: 12 LPA)")
+    assert p_base["structured_data"]["compensation"]["annual_ctc_lpa"]["value"] == 16.0
+    assert p_base["structured_data"]["compensation"]["annual_ctc_lpa"]["status"] == "Unverified"
+    assert p_base["structured_data"]["compensation"]["base_salary_lpa"]["value"] == 12.0
+    assert p_base["conflicts"] == []
+
+
+def test_english_word_it_does_not_trigger_information_technology_branch() -> None:
+    p_circ = _parse_text(
+        "Company: Northstar\nCircuital branches only. It is mandatory to register before the deadline."
+    )
+    elig_circ = p_circ["structured_data"]["eligibility"]
+    assert elig_circ["eligible_branches"]["value"] == ["Circuital Branches"]
+    assert elig_circ["circuital_only"]["value"] is True
+
+    p_mech = _parse_text(
+        "Company: Northstar\nEligible Branches: Mechanical Engineering. It will be an onsite interview."
+    )
+    assert p_mech["structured_data"]["eligibility"]["eligible_branches"]["value"] == [
+        "Mechanical Engineering"
+    ]
+
+    p_it_real = _parse_text("Company: Northstar\nEligible Branches: CSE, IT, ECE, EE")
+    assert "Information Technology" in p_it_real["structured_data"]["eligibility"]["eligible_branches"]["value"]
+
+    p_it_caps = _parse_text(
+        "Company: Northstar\nIT IS MANDATORY TO APPLY BEFORE DEADLINE. Eligible Branches: EE."
+    )
+    assert p_it_caps["structured_data"]["eligibility"]["eligible_branches"]["value"] == [
+        "Electrical Engineering"
+    ]
+
+
+def test_ordinal_deadline_suffixes_and_ambiguity_preservation() -> None:
+    p1 = _parse_text("Company: Northstar\nApplication Deadline: 15th January 2027")
+    assert p1["deadline_iso"] == "2027-01-15"
+    assert p1["structured_data"]["recruitment"]["application_deadline"]["status"] == "Unverified"
+
+    p2 = _parse_text("Company: Northstar\nApplication Deadline: January 1st, 2027")
+    assert p2["deadline_iso"] == "2027-01-01"
+
+    p3 = _parse_text("Company: Northstar\nApplication Deadline: 22nd Sept 2027")
+    assert p3["deadline_iso"] == "2027-09-22"
+
+    p_amb = _parse_text("Company: Northstar\nApplication Deadline: To be confirmed")
+    assert p_amb["deadline_iso"] is None
+    assert p_amb["structured_data"]["recruitment"]["application_deadline"]["status"] == "Ambiguous"
+
+
+def test_two_column_pdf_and_multiline_label_value_extraction() -> None:
+    # 1. Pasted two-line label/value format
+    p_text = _parse_text(
+        "Company\nNorthstar Digital Systems Pvt.\n"
+        "Opportunity title\nGraduate Software Associate\n"
+        "Minimum CGPA\n7.00\n"
+        "Monthly stipend\nINR 30,000 per month\n"
+        "Application Deadline\n31 December 2026"
+    )
+    sd_t = p_text["structured_data"]
+    assert sd_t["company"]["company_name"]["value"] == "Northstar Digital Systems Pvt"
+    assert sd_t["opportunity"]["role_title"]["value"] == "Graduate Software Associate"
+    assert sd_t["eligibility"]["cgpa_cutoff"]["value"] == 7.0
+    assert sd_t["compensation"]["monthly_stipend_inr"]["value"] == 30000
+    assert p_text["deadline_iso"] == "2026-12-31"
+
+    # 2. Synthesized two-column PyMuPDF table layout (left label column, right value column)
+    doc = fitz.open()
+    page = doc.new_page()
+    rows = [
+        ("Company", "Northstar Digital Systems Pvt."),
+        ("Opportunity title", "Graduate Software Associate"),
+        ("Eligible branches", "CSE, IT, ECE, EE"),
+        ("Minimum CGPA", "7.0 out of 10.0"),
+        ("Graduation year", "2027"),
+        ("Active backlogs", "Not allowed at the time of application"),
+        ("Monthly stipend", "INR 30,000 per month"),
+        ("Annual CTC", "Not specified"),
+        ("Application deadline", "15th January 2027"),
+    ]
+    y = 70
+    for label, val in rows:
+        page.insert_text((58, y), label, fontsize=10)
+        page.insert_text((210, y), val, fontsize=10)
+        y += 22
+    synth_pdf = doc.tobytes()
+    doc.close()
+
+    extracted_s = extract_pdf_document(synth_pdf, filename="two_col.pdf", mime_type="application/pdf")
+    parsed_s = parse_notice_pages(extracted_s["pages"], filename="two_col.pdf")
+    sd_s = parsed_s["structured_data"]
+    assert sd_s["company"]["company_name"]["value"] == "Northstar Digital Systems Pvt"
+    assert sd_s["opportunity"]["role_title"]["value"] == "Graduate Software Associate"
+    assert sd_s["eligibility"]["cgpa_cutoff"]["value"] == 7.0
+    assert sd_s["eligibility"]["graduation_year"]["value"] == [2027]
+    assert sd_s["eligibility"]["max_active_backlogs"]["value"] == 0
+    assert sd_s["compensation"]["monthly_stipend_inr"]["value"] == 30000
+    assert sd_s["compensation"]["annual_ctc_lpa"]["value"] is None
+    assert sd_s["compensation"]["annual_ctc_lpa"]["status"] == "Missing"
+    assert parsed_s["deadline_iso"] == "2027-01-15"
+
+    # 3. Real repository two-column QA PDF (Asterbyte Technologies)
+    real_pdf_path = (
+        Path(__file__).resolve().parents[1]
+        / "uploads"
+        / "notices"
+        / "43784978e018412088cb6e98ae47e09d.pdf"
+    )
+    if real_pdf_path.exists():
+        extracted_r = extract_pdf_document(
+            real_pdf_path.read_bytes(),
+            filename=real_pdf_path.name,
+            mime_type="application/pdf",
+        )
+        parsed_r = parse_notice_pages(extracted_r["pages"], filename=real_pdf_path.name)
+        sd_r = parsed_r["structured_data"]
+        assert sd_r["company"]["company_name"]["value"] == "Asterbyte Technologies (Fictional)"
+        assert sd_r["company"]["company_name"]["page"] == 1
+        assert sd_r["opportunity"]["role_title"]["value"] == "Software Development Engineer Intern"
+        assert sd_r["opportunity"]["role_title"]["page"] == 1
+        assert sd_r["eligibility"]["cgpa_cutoff"]["value"] == 7.0
+        assert sd_r["eligibility"]["cgpa_cutoff"]["page"] == 1
+        assert sd_r["eligibility"]["graduation_year"]["value"] == [2027]
+        assert sd_r["eligibility"]["graduation_year"]["page"] == 1
+        assert sd_r["eligibility"]["max_active_backlogs"]["value"] == 0
+        assert sd_r["eligibility"]["max_active_backlogs"]["page"] == 1
+        assert sd_r["compensation"]["monthly_stipend_inr"]["value"] == 40000
+        assert sd_r["compensation"]["monthly_stipend_inr"]["page"] == 1
+        assert sd_r["compensation"]["annual_ctc_lpa"]["value"] is None
+        assert sd_r["compensation"]["annual_ctc_lpa"]["status"] == "Missing"
+        assert parsed_r["deadline_iso"] == "2026-12-31"
+        assert sd_r["recruitment"]["application_deadline"]["page"] == 1
+        assert parsed_r["opportunity_type"] == "UNKNOWN"
+        # Every extracted field preserves evidence metadata
+        for fld in (
+            sd_r["company"]["company_name"],
+            sd_r["opportunity"]["role_title"],
+            sd_r["eligibility"]["cgpa_cutoff"],
+            sd_r["eligibility"]["graduation_year"],
+            sd_r["eligibility"]["max_active_backlogs"],
+            sd_r["compensation"]["monthly_stipend_inr"],
+            sd_r["recruitment"]["application_deadline"],
+        ):
+            assert fld["source_text"]
+            assert fld["page"] == 1
+            assert fld["paragraph"] is not None
+            assert fld["confidence"] > 0.0
+            assert fld["status"] in ("Unverified", "Ambiguous", "Conflicting")

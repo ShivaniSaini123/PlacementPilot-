@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   appendApplicationEvent,
   archiveOfficerNotice,
@@ -10,6 +10,7 @@ import {
   fetchApplicationsWithTimeline,
   fetchNoticeDetail,
   generateNoticeActionPlan,
+  isAbortError,
   listNotices,
   reviewNotice,
   updateActionTask,
@@ -126,6 +127,7 @@ export default function NoticeIntelligenceHub({ isOfficer = false } = {}) {
   // Ad-hoc branch evaluation
   const [branchOverride, setBranchOverride] = useState("");
   const [adHocEval, setAdHocEval] = useState(null);
+  const [evaluating, setEvaluating] = useState(false);
 
   // Action plan tasks
   const [tasks, setTasks] = useState([]);
@@ -135,6 +137,8 @@ export default function NoticeIntelligenceHub({ isOfficer = false } = {}) {
   const [newTaskCompany, setNewTaskCompany] = useState("");
   const [newTaskDue, setNewTaskDue] = useState("");
   const [newTaskPriority, setNewTaskPriority] = useState("medium");
+  const [addingTask, setAddingTask] = useState(false);
+  const detailAbortRef = useRef(null);
 
   // Application memory & timeline
   const [applications, setApplications] = useState([]);
@@ -150,41 +154,67 @@ export default function NoticeIntelligenceHub({ isOfficer = false } = {}) {
   const [error, setError] = useState("");
   const [banner, setBanner] = useState("");
 
-  const refreshNotices = useCallback(async () => {
+  const refreshNotices = useCallback(async ({ signal } = {}) => {
     try {
-      const res = await listNotices();
+      const res = await listNotices({}, { signal });
+      if (signal?.aborted) return;
       setNotices(res.items || []);
-    } catch {
-      // non-blocking
+    } catch (err) {
+      if (isAbortError(err)) return;
+      setError(err.message || "Could not load notices.");
     }
   }, []);
 
-  const refreshTasks = useCallback(async () => {
+  const refreshTasks = useCallback(async ({ signal } = {}) => {
     try {
-      const res = await fetchActionTasks({
-        company: taskCompanyFilter || undefined,
-        overdue_only: taskOverdueOnly ? "true" : undefined,
-      });
+      const res = await fetchActionTasks(
+        {
+          company: taskCompanyFilter || undefined,
+          overdue_only: taskOverdueOnly ? "true" : undefined,
+        },
+        { signal }
+      );
+      if (signal?.aborted) return;
       setTasks(res.items || []);
-    } catch {
-      // non-blocking
+    } catch (err) {
+      if (isAbortError(err)) return;
+      setError(err.message || "Could not load action tasks.");
     }
   }, [taskCompanyFilter, taskOverdueOnly]);
 
-  const refreshApplications = useCallback(async () => {
+  const refreshApplications = useCallback(async ({ signal } = {}) => {
     try {
-      const res = await fetchApplicationsWithTimeline();
+      const res = await fetchApplicationsWithTimeline({}, { signal });
+      if (signal?.aborted) return;
       setApplications(res.items || []);
-    } catch {
-      // non-blocking
+    } catch (err) {
+      if (isAbortError(err)) return;
+      setError(err.message || "Could not load applications.");
     }
   }, []);
 
   useEffect(() => {
-    refreshNotices();
-    refreshTasks();
-    refreshApplications();
-  }, [refreshNotices, refreshTasks, refreshApplications]);
+    const controller = new AbortController();
+    refreshNotices({ signal: controller.signal });
+    return () => {
+      controller.abort();
+      if (detailAbortRef.current) detailAbortRef.current.abort();
+    };
+  }, [refreshNotices]);
+
+  useEffect(() => {
+    if (isOfficer || section !== "tasks") return undefined;
+    const controller = new AbortController();
+    refreshTasks({ signal: controller.signal });
+    return () => controller.abort();
+  }, [isOfficer, section, refreshTasks]);
+
+  useEffect(() => {
+    if (isOfficer || section !== "timeline") return undefined;
+    const controller = new AbortController();
+    refreshApplications({ signal: controller.signal });
+    return () => controller.abort();
+  }, [isOfficer, section, refreshApplications]);
 
   function hydrateReviewForm(detail) {
     const sd = detail?.structured_data || {};
@@ -244,19 +274,28 @@ export default function NoticeIntelligenceHub({ isOfficer = false } = {}) {
   }
 
   async function openNotice(noticeId, targetSection = "review") {
+    if (detailAbortRef.current) detailAbortRef.current.abort();
+    const controller = new AbortController();
+    detailAbortRef.current = controller;
     setLoadingNotice(true);
     setError("");
     setAdHocEval(null);
     try {
-      const detail = await fetchNoticeDetail(noticeId);
+      const detail = await fetchNoticeDetail(noticeId, {
+        signal: controller.signal,
+      });
+      if (detailAbortRef.current !== controller) return;
       setSelectedNotice(detail);
       hydrateReviewForm(detail);
       const editable = isOfficer || detail?.visibility === "private_student";
       setSection(targetSection === "review" && !editable ? "eligibility" : targetSection);
     } catch (err) {
+      if (isAbortError(err) || detailAbortRef.current !== controller) return;
       setError(err.message || "Could not load notice.");
     } finally {
-      setLoadingNotice(false);
+      if (detailAbortRef.current === controller) {
+        setLoadingNotice(false);
+      }
     }
   }
 
@@ -431,7 +470,8 @@ export default function NoticeIntelligenceHub({ isOfficer = false } = {}) {
   }
 
   async function handleRecalculateEligibility(useOverride = false) {
-    if (!selectedNotice) return;
+    if (!selectedNotice || evaluating) return;
+    setEvaluating(true);
     setError("");
     try {
       const res = await evaluateNotice(
@@ -451,12 +491,15 @@ export default function NoticeIntelligenceHub({ isOfficer = false } = {}) {
       }
     } catch (err) {
       setError(err.message || "Eligibility evaluation failed.");
+    } finally {
+      setEvaluating(false);
     }
   }
 
   async function handleAddTask(e) {
     e.preventDefault();
-    if (!newTaskTitle.trim()) return;
+    if (!newTaskTitle.trim() || addingTask) return;
+    setAddingTask(true);
     setError("");
     try {
       await createActionTask({
@@ -473,6 +516,8 @@ export default function NoticeIntelligenceHub({ isOfficer = false } = {}) {
       setBanner("Task added to your action plan.");
     } catch (err) {
       setError(err.message || "Could not create task.");
+    } finally {
+      setAddingTask(false);
     }
   }
 
@@ -1148,13 +1193,15 @@ export default function NoticeIntelligenceHub({ isOfficer = false } = {}) {
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
+                    disabled={evaluating}
                     onClick={() => handleRecalculateEligibility(false)}
-                    className="rounded-lg bg-indigo-500 px-3 py-1.5 text-xs font-bold text-white hover:bg-indigo-400"
+                    className="rounded-lg bg-indigo-500 px-3 py-1.5 text-xs font-bold text-white hover:bg-indigo-400 disabled:opacity-50"
                   >
-                    ↻ Recalculate Against My Profile
+                    {evaluating ? "Evaluating..." : "↻ Recalculate Against My Profile"}
                   </button>
                   <input
                     type="text"
+                    aria-label="Test another branch"
                     value={branchOverride}
                     onChange={(e) => setBranchOverride(e.target.value)}
                     placeholder="Test another branch (e.g. ECE, Mechanical)..."
@@ -1162,11 +1209,11 @@ export default function NoticeIntelligenceHub({ isOfficer = false } = {}) {
                   />
                   <button
                     type="button"
-                    disabled={!branchOverride.trim()}
+                    disabled={!branchOverride.trim() || evaluating}
                     onClick={() => handleRecalculateEligibility(true)}
                     className="rounded-lg border border-slate-700 bg-[#0a1221] px-3 py-1.5 text-xs font-semibold text-slate-200 hover:border-indigo-400 disabled:opacity-40"
                   >
-                    Check Branch (Profile Unchanged)
+                    {evaluating ? "Checking..." : "Check Branch (Profile Unchanged)"}
                   </button>
                 </div>
 
@@ -1309,9 +1356,10 @@ export default function NoticeIntelligenceHub({ isOfficer = false } = {}) {
                 </select>
                 <button
                   type="submit"
-                  className="flex-1 rounded-lg bg-indigo-500 px-3 py-1.5 text-xs font-bold text-white hover:bg-indigo-400"
+                  disabled={addingTask || !newTaskTitle.trim()}
+                  className="flex-1 rounded-lg bg-indigo-500 px-3 py-1.5 text-xs font-bold text-white hover:bg-indigo-400 disabled:opacity-50"
                 >
-                  Add
+                  {addingTask ? "Adding..." : "Add"}
                 </button>
               </div>
             </form>

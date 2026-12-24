@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   Bell,
@@ -25,10 +25,6 @@ import {
   X,
 } from "lucide-react";
 import BrandLogo from "../components/BrandLogo.jsx";
-import ChatWorkspace from "../components/ChatWorkspace.jsx";
-import NoticeIntelligenceHub from "../components/NoticeIntelligenceHub.jsx";
-import OpportunitiesHub from "../components/OpportunitiesHub.jsx";
-import HomePage from "./HomePage.jsx";
 import {
   appendApplicationEvent,
   changePassword,
@@ -43,9 +39,30 @@ import {
   fetchStudentDashboard,
   fetchStudentProfile,
   fetchUnifiedOpportunities,
+  isAbortError,
   updateActionTask,
   updateStudentProfile,
 } from "../services/agentApi.js";
+
+const ChatWorkspace = lazy(() => import("../components/ChatWorkspace.jsx"));
+const NoticeIntelligenceHub = lazy(() =>
+  import("../components/NoticeIntelligenceHub.jsx")
+);
+const OpportunitiesHub = lazy(() => import("../components/OpportunitiesHub.jsx"));
+const HomePage = lazy(() => import("./HomePage.jsx"));
+
+function SectionLoader({ label = "Loading section..." }) {
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      className="flex items-center justify-center gap-3 rounded-2xl border border-slate-800 bg-[#0b1222] py-16 text-xs text-slate-300"
+    >
+      <div className="h-4 w-4 animate-spin rounded-full border-2 border-indigo-400 border-t-transparent" />
+      <span>{label}</span>
+    </div>
+  );
+}
 
 const STUDENT_NAV = [
   { id: "dashboard", path: "/student/dashboard", label: "Overview", icon: LayoutDashboard },
@@ -152,18 +169,26 @@ export default function StudentPortal({
   // Applications & Interview Tracker data
   const [apps, setApps] = useState([]);
   const [appsLoading, setAppsLoading] = useState(false);
+  const [appsError, setAppsError] = useState("");
   const [appStageFilter, setAppStageFilter] = useState("");
   const [newApp, setNewApp] = useState({ company: "", role: "", status: "Applied", deadline: "", notes: "" });
+  const [creatingApp, setCreatingApp] = useState(false);
+  const [updatingAppId, setUpdatingAppId] = useState(null);
   const [roundForm, setRoundForm] = useState({ appId: null, status: "Interview Scheduled", round_name: "", round_date: "", notes: "" });
+  const [savingRound, setSavingRound] = useState(false);
 
   // Preparation Tasks data
   const [tasks, setTasks] = useState([]);
   const [tasksLoading, setTasksLoading] = useState(false);
+  const [tasksError, setTasksError] = useState("");
   const [newTask, setNewTask] = useState({ company_name: "", title: "", due_date: "", priority: "medium" });
+  const [creatingTask, setCreatingTask] = useState(false);
+  const [busyTaskId, setBusyTaskId] = useState(null);
 
   // Notifications data
   const [announcements, setAnnouncements] = useState([]);
   const [notifLoading, setNotifLoading] = useState(false);
+  const [notifError, setNotifError] = useState("");
 
   // Profile editor data
   const [profileForm, setProfileForm] = useState({
@@ -181,13 +206,23 @@ export default function StudentPortal({
     class_12_percentage: "",
     education_gap_years: "",
   });
+  const [profileLoading, setProfileLoading] = useState(false);
+  const [profileLoadError, setProfileLoadError] = useState("");
   const [profileSaving, setProfileSaving] = useState(false);
 
   // Settings security forms
   const [curPass, setCurPass] = useState("");
   const [newPass, setNewPass] = useState("");
+  const [passwordSaving, setPasswordSaving] = useState(false);
   const [deactPass, setDeactPass] = useState("");
+  const [deactivating, setDeactivating] = useState(false);
   const [showDeactConfirm, setShowDeactConfirm] = useState(false);
+
+  const overviewAbortRef = useRef(null);
+  const appsAbortRef = useRef(null);
+  const tasksAbortRef = useRef(null);
+  const notifAbortRef = useRef(null);
+  const profileAbortRef = useRef(null);
 
   const showToast = useCallback((message, type = "success") => {
     setToast({ message, type });
@@ -199,75 +234,136 @@ export default function StudentPortal({
     return () => clearTimeout(t);
   }, [toast]);
 
+  // Close mobile sidebar with Escape key
+  useEffect(() => {
+    if (!sidebarOpen) return undefined;
+    const onKeyDown = (e) => {
+      if (e.key === "Escape") setSidebarOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [sidebarOpen]);
+
   // Backend health check
   useEffect(() => {
-    fetchHealth()
-      .then(() => setHealthOnline(true))
-      .catch(() => setHealthOnline(false));
+    const controller = new AbortController();
+    fetchHealth({ signal: controller.signal })
+      .then(() => {
+        if (!controller.signal.aborted) setHealthOnline(true);
+      })
+      .catch((err) => {
+        if (!isAbortError(err)) setHealthOnline(false);
+      });
+    return () => controller.abort();
   }, []);
 
+  useEffect(
+    () => () => {
+      overviewAbortRef.current?.abort();
+      appsAbortRef.current?.abort();
+      tasksAbortRef.current?.abort();
+      notifAbortRef.current?.abort();
+      profileAbortRef.current?.abort();
+    },
+    []
+  );
+
   const loadOverview = useCallback(async () => {
+    overviewAbortRef.current?.abort();
+    const controller = new AbortController();
+    overviewAbortRef.current = controller;
     setDashLoading(true);
     setDashError("");
     try {
       const [dRes, uRes] = await Promise.all([
-        fetchStudentDashboard(),
-        fetchUnifiedOpportunities({ feed: "for_you", page: 1, page_size: 6 }).catch(() => null),
+        fetchStudentDashboard({ signal: controller.signal }),
+        fetchUnifiedOpportunities(
+          { feed: "for_you", page: 1, page_size: 6 },
+          { signal: controller.signal }
+        ).catch((err) => (isAbortError(err) ? Promise.reject(err) : null)),
       ]);
+      if (overviewAbortRef.current !== controller) return;
       setDashData(dRes);
       setUnifiedPreview(uRes);
     } catch (err) {
+      if (isAbortError(err) || overviewAbortRef.current !== controller) return;
       setDashError(err.message || "Could not load student overview.");
     } finally {
-      setDashLoading(false);
+      if (overviewAbortRef.current === controller) {
+        setDashLoading(false);
+      }
     }
   }, []);
 
   const loadApplications = useCallback(async () => {
+    appsAbortRef.current?.abort();
+    const controller = new AbortController();
+    appsAbortRef.current = controller;
     setAppsLoading(true);
+    setAppsError("");
     try {
-      const res = await fetchApplicationsWithTimeline();
+      const res = await fetchApplicationsWithTimeline({}, { signal: controller.signal });
+      if (appsAbortRef.current !== controller) return;
       setApps(res.items || []);
     } catch (err) {
-      showToast(err.message || "Could not load applications.", "error");
+      if (isAbortError(err) || appsAbortRef.current !== controller) return;
+      setAppsError(err.message || "Could not load applications.");
     } finally {
-      setAppsLoading(false);
+      if (appsAbortRef.current === controller) {
+        setAppsLoading(false);
+      }
     }
-  }, [showToast]);
+  }, []);
 
   const loadTasks = useCallback(async () => {
+    tasksAbortRef.current?.abort();
+    const controller = new AbortController();
+    tasksAbortRef.current = controller;
     setTasksLoading(true);
+    setTasksError("");
     try {
-      const res = await fetchActionTasks();
+      const res = await fetchActionTasks({}, { signal: controller.signal });
+      if (tasksAbortRef.current !== controller) return;
       setTasks(res.items || []);
     } catch (err) {
-      showToast(err.message || "Could not load preparation tasks.", "error");
+      if (isAbortError(err) || tasksAbortRef.current !== controller) return;
+      setTasksError(err.message || "Could not load preparation tasks.");
     } finally {
-      setTasksLoading(false);
+      if (tasksAbortRef.current === controller) {
+        setTasksLoading(false);
+      }
     }
-  }, [showToast]);
+  }, []);
 
   const loadNotifications = useCallback(async () => {
+    notifAbortRef.current?.abort();
+    const controller = new AbortController();
+    notifAbortRef.current = controller;
     setNotifLoading(true);
+    setNotifError("");
     try {
-      const [annRes, dashRes, taskRes] = await Promise.all([
-        fetchAnnouncements(),
-        fetchStudentDashboard().catch(() => null),
-        fetchActionTasks().catch(() => ({ items: [] })),
-      ]);
+      const annRes = await fetchAnnouncements({ signal: controller.signal });
+      if (notifAbortRef.current !== controller) return;
       setAnnouncements(annRes.items || []);
-      if (dashRes) setDashData(dashRes);
-      setTasks(taskRes.items || []);
-    } catch {
-      // keep existing state
+    } catch (err) {
+      if (isAbortError(err) || notifAbortRef.current !== controller) return;
+      setNotifError(err.message || "Could not load campus announcements.");
     } finally {
-      setNotifLoading(false);
+      if (notifAbortRef.current === controller) {
+        setNotifLoading(false);
+      }
     }
   }, []);
 
   const loadProfile = useCallback(async () => {
+    profileAbortRef.current?.abort();
+    const controller = new AbortController();
+    profileAbortRef.current = controller;
+    setProfileLoading(true);
+    setProfileLoadError("");
     try {
-      const p = await fetchStudentProfile();
+      const p = await fetchStudentProfile({ signal: controller.signal });
+      if (profileAbortRef.current !== controller) return;
       if (p) {
         setProfileForm({
           full_name: p.full_name || authIdentity?.user?.full_name || "",
@@ -285,8 +381,13 @@ export default function StudentPortal({
           education_gap_years: p.education_gap_years != null ? String(p.education_gap_years) : "",
         });
       }
-    } catch {
-      // ignore
+    } catch (err) {
+      if (isAbortError(err) || profileAbortRef.current !== controller) return;
+      setProfileLoadError(err.message || "Could not load your saved academic profile.");
+    } finally {
+      if (profileAbortRef.current === controller) {
+        setProfileLoading(false);
+      }
     }
   }, [authIdentity]);
 
@@ -310,6 +411,8 @@ export default function StudentPortal({
 
   async function handleCreateApplication(e) {
     e.preventDefault();
+    if (creatingApp) return;
+    setCreatingApp(true);
     try {
       await createOrUpdateApplication({
         company: newApp.company.trim(),
@@ -323,22 +426,29 @@ export default function StudentPortal({
       await loadApplications();
     } catch (err) {
       showToast(err.message || "Failed to track application.", "error");
+    } finally {
+      setCreatingApp(false);
     }
   }
 
   async function handleUpdateAppStage(appId, nextStatus) {
+    if (updatingAppId === appId) return;
+    setUpdatingAppId(appId);
     try {
       await appendApplicationEvent(appId, { status: nextStatus });
       showToast(`Application updated to ${nextStatus}.`);
       await loadApplications();
     } catch (err) {
       showToast(err.message || "Could not update stage.", "error");
+    } finally {
+      setUpdatingAppId(null);
     }
   }
 
   async function handleAddInterviewRound(e) {
     e.preventDefault();
-    if (!roundForm.appId) return;
+    if (!roundForm.appId || savingRound) return;
+    setSavingRound(true);
     try {
       await appendApplicationEvent(roundForm.appId, {
         status: roundForm.status,
@@ -351,11 +461,15 @@ export default function StudentPortal({
       await loadApplications();
     } catch (err) {
       showToast(err.message || "Could not log interview update.", "error");
+    } finally {
+      setSavingRound(false);
     }
   }
 
   async function handleCreateTask(e) {
     e.preventDefault();
+    if (creatingTask) return;
+    setCreatingTask(true);
     try {
       await createActionTask({
         company_name: newTask.company_name.trim() || "General Prep",
@@ -368,31 +482,42 @@ export default function StudentPortal({
       await loadTasks();
     } catch (err) {
       showToast(err.message || "Could not create task.", "error");
+    } finally {
+      setCreatingTask(false);
     }
   }
 
   async function handleToggleTask(task) {
+    if (busyTaskId === task.task_id) return;
     const nextStatus = task.status === "Completed" ? "Pending" : "Completed";
+    setBusyTaskId(task.task_id);
     try {
       await updateActionTask(task.task_id, { status: nextStatus });
       await loadTasks();
     } catch (err) {
       showToast(err.message || "Could not update task.", "error");
+    } finally {
+      setBusyTaskId(null);
     }
   }
 
   async function handleDeleteTask(taskId) {
+    if (busyTaskId === taskId) return;
+    setBusyTaskId(taskId);
     try {
       await deleteActionTask(taskId);
       showToast("Task removed.");
       await loadTasks();
     } catch (err) {
       showToast(err.message || "Could not delete task.", "error");
+    } finally {
+      setBusyTaskId(null);
     }
   }
 
   async function handleSaveProfile(e) {
     e.preventDefault();
+    if (profileSaving) return;
     setProfileSaving(true);
     try {
       await updateStudentProfile({
@@ -424,6 +549,12 @@ export default function StudentPortal({
 
   async function handleChangePassword(e) {
     e.preventDefault();
+    if (passwordSaving) return;
+    if (newPass.length < 8) {
+      showToast("New password must be at least 8 characters long.", "error");
+      return;
+    }
+    setPasswordSaving(true);
     try {
       await changePassword({ current_password: curPass, new_password: newPass });
       setCurPass("");
@@ -431,16 +562,22 @@ export default function StudentPortal({
       showToast("Password updated securely.");
     } catch (err) {
       showToast(err.message || "Password update failed.", "error");
+    } finally {
+      setPasswordSaving(false);
     }
   }
 
   async function handleDeactivate(e) {
     e.preventDefault();
+    if (deactivating) return;
+    setDeactivating(true);
     try {
       await deactivateAccount(deactPass);
       onLogout();
     } catch (err) {
       showToast(err.message || "Account deactivation failed.", "error");
+    } finally {
+      setDeactivating(false);
     }
   }
 
@@ -495,6 +632,7 @@ export default function StudentPortal({
               <button
                 key={item.id}
                 type="button"
+                aria-current={active ? "page" : undefined}
                 onClick={() => navClick(item.path)}
                 className={`flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left text-xs font-semibold transition ${
                   active
@@ -538,6 +676,7 @@ export default function StudentPortal({
               type="button"
               onClick={() => setSidebarOpen(true)}
               aria-label="Open menu"
+              aria-expanded={sidebarOpen}
               className="rounded-xl border border-slate-200 p-2 text-slate-600 hover:bg-slate-100 lg:hidden dark:border-slate-800 dark:text-slate-300"
             >
               <Menu className="h-4 w-4" />
@@ -590,7 +729,8 @@ export default function StudentPortal({
         {toast && (
           <div className="fixed right-5 bottom-5 z-50 max-w-sm">
             <div
-              role="status"
+              role={toast.type === "error" ? "alert" : "status"}
+              aria-live="polite"
               className={`flex items-center gap-2.5 rounded-xl border px-4 py-3 text-xs font-semibold shadow-lg ${
                 toast.type === "error"
                   ? "border-red-200 bg-red-50 text-red-800 dark:border-red-500/40 dark:bg-red-950 dark:text-red-200"
@@ -615,8 +755,18 @@ export default function StudentPortal({
               {dashLoading ? (
                 <SkeletonCards count={4} />
               ) : dashError ? (
-                <div className="rounded-2xl border border-red-200 bg-red-50 p-5 text-sm text-red-700 dark:border-red-500/30 dark:bg-red-500/10 dark:text-red-200">
-                  {dashError}
+                <div
+                  role="alert"
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-red-200 bg-red-50 p-5 text-sm text-red-700 dark:border-red-500/30 dark:bg-red-500/10 dark:text-red-200"
+                >
+                  <span>{dashError}</span>
+                  <button
+                    type="button"
+                    onClick={loadOverview}
+                    className="rounded-xl border border-red-300 bg-white px-3.5 py-1.5 text-xs font-bold text-red-700 hover:bg-red-50 dark:border-red-500/40 dark:bg-red-500/15 dark:text-red-200"
+                  >
+                    Retry
+                  </button>
                 </div>
               ) : (
                 <>
@@ -839,7 +989,9 @@ export default function StudentPortal({
           {/* 2. OPPORTUNITIES HUB (Reuses Unified OpportunitiesHub.jsx) */}
           {section === "opportunities" && (
             <div className="pp-embedded-surface rounded-2xl border border-slate-200 bg-[#0b1222] p-4 shadow-sm sm:p-6 dark:border-slate-800">
-              <OpportunitiesHub />
+              <Suspense fallback={<SectionLoader label="Loading Opportunities Hub..." />}>
+                <OpportunitiesHub />
+              </Suspense>
             </div>
           )}
 
@@ -854,6 +1006,7 @@ export default function StudentPortal({
                   <input
                     type="text"
                     required
+                    aria-label="Company name"
                     value={newApp.company}
                     onChange={(e) => setNewApp({ ...newApp, company: e.target.value })}
                     placeholder="Company name"
@@ -862,12 +1015,14 @@ export default function StudentPortal({
                   <input
                     type="text"
                     required
+                    aria-label="Role or position"
                     value={newApp.role}
                     onChange={(e) => setNewApp({ ...newApp, role: e.target.value })}
                     placeholder="Role / Position"
                     className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-white"
                   />
                   <select
+                    aria-label="Application stage"
                     value={newApp.status}
                     onChange={(e) => setNewApp({ ...newApp, status: e.target.value })}
                     className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-white"
@@ -880,16 +1035,18 @@ export default function StudentPortal({
                   </select>
                   <input
                     type="date"
+                    aria-label="Application deadline"
                     value={newApp.deadline}
                     onChange={(e) => setNewApp({ ...newApp, deadline: e.target.value })}
                     className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-white"
                   />
                   <button
                     type="submit"
-                    className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-bold text-white hover:bg-indigo-700"
+                    disabled={creatingApp}
+                    className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-bold text-white hover:bg-indigo-700 disabled:opacity-50"
                   >
                     <Plus className="h-3.5 w-3.5" />
-                    Add Application
+                    {creatingApp ? "Adding..." : "Add Application"}
                   </button>
                 </form>
               </div>
@@ -915,13 +1072,31 @@ export default function StudentPortal({
                     </select>
                     <button
                       type="button"
+                      aria-label="Refresh applications"
+                      disabled={appsLoading}
                       onClick={loadApplications}
-                      className="rounded-xl border border-slate-200 p-2 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300"
+                      className="rounded-xl border border-slate-200 p-2 text-slate-600 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:text-slate-300"
                     >
-                      <RefreshCw className="h-3.5 w-3.5" />
+                      <RefreshCw className={`h-3.5 w-3.5 ${appsLoading ? "animate-spin" : ""}`} />
                     </button>
                   </div>
                 </div>
+
+                {appsError && (
+                  <div
+                    role="alert"
+                    className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-700 dark:border-red-500/30 dark:bg-red-500/10 dark:text-red-200"
+                  >
+                    <span>{appsError}</span>
+                    <button
+                      type="button"
+                      onClick={loadApplications}
+                      className="rounded-lg border border-red-300 bg-white px-3 py-1 font-bold text-red-700 hover:bg-red-50 dark:border-red-500/40 dark:bg-red-500/15 dark:text-red-200"
+                    >
+                      Retry
+                    </button>
+                  </div>
+                )}
 
                 {appsLoading ? (
                   <p className="py-10 text-center text-xs text-slate-500">Loading applications...</p>
@@ -962,9 +1137,10 @@ export default function StudentPortal({
                             <td className="py-3">
                               <select
                                 aria-label={`Update status for ${a.company}`}
+                                disabled={updatingAppId === a.id}
                                 value={a.status}
                                 onChange={(e) => handleUpdateAppStage(a.id, e.target.value)}
-                                className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-800 dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+                                className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-800 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-white"
                               >
                                 {APP_STAGES.map((st) => (
                                   <option key={st} value={st}>
@@ -986,7 +1162,9 @@ export default function StudentPortal({
           {/* 4. RESUME & DOCUMENTS (Reuses NoticeIntelligenceHub.jsx) */}
           {section === "documents" && (
             <div className="pp-embedded-surface rounded-2xl border border-slate-200 bg-[#0b1222] p-4 shadow-sm sm:p-6 dark:border-slate-800">
-              <NoticeIntelligenceHub />
+              <Suspense fallback={<SectionLoader label="Loading Notice Intelligence Hub..." />}>
+                <NoticeIntelligenceHub />
+              </Suspense>
             </div>
           )}
 
@@ -994,14 +1172,47 @@ export default function StudentPortal({
           {section === "interviews" && (
             <div className="space-y-6">
               <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900">
-                <h2 className="text-sm font-bold text-slate-900 dark:text-white">
-                  Active Assessments & Interviews ({interviewApps.length})
-                </h2>
-                <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                  Applications currently in Online Assessment, Shortlisted, or Interview stages.
-                </p>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+                      Active Assessments & Interviews ({interviewApps.length})
+                    </h2>
+                    <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                      Applications currently in Online Assessment, Shortlisted, or Interview stages.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    aria-label="Refresh interview tracker"
+                    disabled={appsLoading}
+                    onClick={loadApplications}
+                    className="rounded-xl border border-slate-200 p-2 text-slate-600 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:text-slate-300"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${appsLoading ? "animate-spin" : ""}`} />
+                  </button>
+                </div>
 
-                {interviewApps.length === 0 ? (
+                {appsError && (
+                  <div
+                    role="alert"
+                    className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-700 dark:border-red-500/30 dark:bg-red-500/10 dark:text-red-200"
+                  >
+                    <span>{appsError}</span>
+                    <button
+                      type="button"
+                      onClick={loadApplications}
+                      className="rounded-lg border border-red-300 bg-white px-3 py-1 font-bold text-red-700 hover:bg-red-50 dark:border-red-500/40 dark:bg-red-500/15 dark:text-red-200"
+                    >
+                      Retry
+                    </button>
+                  </div>
+                )}
+
+                {appsLoading ? (
+                  <p className="py-10 text-center text-xs text-slate-500">
+                    Loading interview rounds...
+                  </p>
+                ) : interviewApps.length === 0 ? (
                   <div className="mt-4 rounded-xl border border-dashed border-slate-200 p-10 text-center text-xs text-slate-500 dark:border-slate-800">
                     No active assessment or interview rounds yet. Update an application to &ldquo;Assessment Scheduled&rdquo; or &ldquo;Interview Scheduled&rdquo; in My Applications to track rounds here.
                   </div>
@@ -1058,6 +1269,7 @@ export default function StudentPortal({
                     className="mt-5 grid gap-3 rounded-xl border border-indigo-200 bg-indigo-50/60 p-4 sm:grid-cols-4 dark:border-indigo-500/30 dark:bg-indigo-950/30"
                   >
                     <select
+                      aria-label="Interview round stage"
                       value={roundForm.status}
                       onChange={(e) => setRoundForm({ ...roundForm, status: e.target.value })}
                       className="rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs dark:border-slate-700 dark:bg-slate-800 dark:text-white"
@@ -1070,6 +1282,7 @@ export default function StudentPortal({
                     </select>
                     <input
                       type="text"
+                      aria-label="Round name"
                       placeholder="Round name (e.g. Technical Round 1)"
                       value={roundForm.round_name}
                       onChange={(e) => setRoundForm({ ...roundForm, round_name: e.target.value })}
@@ -1077,6 +1290,7 @@ export default function StudentPortal({
                     />
                     <input
                       type="date"
+                      aria-label="Round date"
                       value={roundForm.round_date}
                       onChange={(e) => setRoundForm({ ...roundForm, round_date: e.target.value })}
                       className="rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs dark:border-slate-700 dark:bg-slate-800 dark:text-white"
@@ -1084,14 +1298,16 @@ export default function StudentPortal({
                     <div className="flex gap-2">
                       <button
                         type="submit"
-                        className="flex-1 rounded-lg bg-indigo-600 px-3 py-2 text-xs font-bold text-white hover:bg-indigo-700"
+                        disabled={savingRound}
+                        className="flex-1 rounded-lg bg-indigo-600 px-3 py-2 text-xs font-bold text-white hover:bg-indigo-700 disabled:opacity-50"
                       >
-                        Save
+                        {savingRound ? "Saving..." : "Save"}
                       </button>
                       <button
                         type="button"
+                        disabled={savingRound}
                         onClick={() => setRoundForm({ ...roundForm, appId: null })}
-                        className="rounded-lg border border-slate-300 px-2.5 py-2 text-xs text-slate-600 dark:border-slate-700 dark:text-slate-300"
+                        className="rounded-lg border border-slate-300 px-2.5 py-2 text-xs text-slate-600 disabled:opacity-50 dark:border-slate-700 dark:text-slate-300"
                       >
                         Cancel
                       </button>
@@ -1112,6 +1328,7 @@ export default function StudentPortal({
                 <form onSubmit={handleCreateTask} className="mt-3 grid gap-3 sm:grid-cols-5">
                   <input
                     type="text"
+                    aria-label="Company or topic"
                     value={newTask.company_name}
                     onChange={(e) => setNewTask({ ...newTask, company_name: e.target.value })}
                     placeholder="Company / Topic"
@@ -1120,6 +1337,7 @@ export default function StudentPortal({
                   <input
                     type="text"
                     required
+                    aria-label="Preparation task title"
                     value={newTask.title}
                     onChange={(e) => setNewTask({ ...newTask, title: e.target.value })}
                     placeholder="Task (e.g. Practice DSA graphs)"
@@ -1127,24 +1345,52 @@ export default function StudentPortal({
                   />
                   <input
                     type="date"
+                    aria-label="Task due date"
                     value={newTask.due_date}
                     onChange={(e) => setNewTask({ ...newTask, due_date: e.target.value })}
                     className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-800 dark:text-white"
                   />
                   <button
                     type="submit"
-                    className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-bold text-white hover:bg-indigo-700"
+                    disabled={creatingTask}
+                    className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-bold text-white hover:bg-indigo-700 disabled:opacity-50"
                   >
                     <Plus className="h-3.5 w-3.5" />
-                    Add Task
+                    {creatingTask ? "Adding..." : "Add Task"}
                   </button>
                 </form>
               </div>
 
               <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900">
-                <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-                  Action Checklist ({tasks.length})
-                </h3>
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                    Action Checklist ({tasks.length})
+                  </h3>
+                  <button
+                    type="button"
+                    aria-label="Refresh preparation tasks"
+                    disabled={tasksLoading}
+                    onClick={loadTasks}
+                    className="rounded-xl border border-slate-200 p-2 text-slate-600 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:text-slate-300"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${tasksLoading ? "animate-spin" : ""}`} />
+                  </button>
+                </div>
+                {tasksError && (
+                  <div
+                    role="alert"
+                    className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-700 dark:border-red-500/30 dark:bg-red-500/10 dark:text-red-200"
+                  >
+                    <span>{tasksError}</span>
+                    <button
+                      type="button"
+                      onClick={loadTasks}
+                      className="rounded-lg border border-red-300 bg-white px-3 py-1 font-bold text-red-700 hover:bg-red-50 dark:border-red-500/40 dark:bg-red-500/15 dark:text-red-200"
+                    >
+                      Retry
+                    </button>
+                  </div>
+                )}
                 {tasksLoading ? (
                   <p className="py-8 text-center text-xs text-slate-500">Loading tasks...</p>
                 ) : tasks.length === 0 ? (
@@ -1161,9 +1407,10 @@ export default function StudentPortal({
                         <label className="flex cursor-pointer items-start gap-3">
                           <input
                             type="checkbox"
+                            disabled={busyTaskId === t.task_id}
                             checked={t.status === "Completed"}
                             onChange={() => handleToggleTask(t)}
-                            className="mt-0.5 h-4 w-4 rounded accent-indigo-600"
+                            className="mt-0.5 h-4 w-4 rounded accent-indigo-600 disabled:opacity-50"
                           />
                           <div>
                             <p
@@ -1184,9 +1431,10 @@ export default function StudentPortal({
                         </label>
                         <button
                           type="button"
+                          disabled={busyTaskId === t.task_id}
                           aria-label={`Delete task ${t.title}`}
                           onClick={() => handleDeleteTask(t.task_id)}
-                          className="rounded-lg p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-500/15"
+                          className="rounded-lg p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-600 disabled:opacity-40 dark:hover:bg-red-500/15"
                         >
                           <Trash2 className="h-4 w-4" />
                         </button>
@@ -1218,7 +1466,9 @@ export default function StudentPortal({
                 </button>
               </div>
               <div className="pp-embedded-surface rounded-2xl border border-slate-200 bg-[#0b1222] p-3 shadow-sm sm:p-4 dark:border-slate-800">
-                <ChatWorkspace />
+                <Suspense fallback={<SectionLoader label="Loading AI Placement Assistant..." />}>
+                  <ChatWorkspace />
+                </Suspense>
               </div>
             </div>
           )}
@@ -1234,7 +1484,9 @@ export default function StudentPortal({
                 ← Back to AI Placement Assistant
               </button>
               <div className="pp-embedded-surface rounded-2xl border border-slate-200 shadow-sm dark:border-slate-800">
-                <HomePage authIdentity={authIdentity} onLogout={onLogout} />
+                <Suspense fallback={<SectionLoader label="Loading Agent Run Inspector..." />}>
+                  <HomePage authIdentity={authIdentity} onLogout={onLogout} />
+                </Suspense>
               </div>
             </div>
           )}
@@ -1243,9 +1495,35 @@ export default function StudentPortal({
           {section === "notifications" && (
             <div className="space-y-6">
               <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900">
-                <h2 className="text-sm font-bold text-slate-900 dark:text-white">
-                  Campus Placement Announcements ({announcements.length})
-                </h2>
+                <div className="flex items-center justify-between gap-2">
+                  <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+                    Campus Placement Announcements ({announcements.length})
+                  </h2>
+                  <button
+                    type="button"
+                    aria-label="Refresh notifications"
+                    disabled={notifLoading}
+                    onClick={loadNotifications}
+                    className="rounded-xl border border-slate-200 p-2 text-slate-600 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:text-slate-300"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${notifLoading ? "animate-spin" : ""}`} />
+                  </button>
+                </div>
+                {notifError && (
+                  <div
+                    role="alert"
+                    className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-700 dark:border-red-500/30 dark:bg-red-500/10 dark:text-red-200"
+                  >
+                    <span>{notifError}</span>
+                    <button
+                      type="button"
+                      onClick={loadNotifications}
+                      className="rounded-lg border border-red-300 bg-white px-3 py-1 font-bold text-red-700 hover:bg-red-50 dark:border-red-500/40 dark:bg-red-500/15 dark:text-red-200"
+                    >
+                      Retry
+                    </button>
+                  </div>
+                )}
                 {notifLoading ? (
                   <p className="py-8 text-center text-xs text-slate-500">Loading notifications...</p>
                 ) : announcements.length === 0 ? (
@@ -1279,19 +1557,45 @@ export default function StudentPortal({
           {/* 9. MY PROFILE */}
           {section === "profile" && (
             <div className="mx-auto max-w-3xl rounded-2xl border border-slate-200 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-slate-900">
-              <h2 className="text-base font-extrabold text-slate-900 dark:text-white">
-                Academic & Eligibility Profile
-              </h2>
-              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                Every save automatically recalculates your deterministic eligibility across all visible campus notices and opportunities.
-              </p>
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h2 className="text-base font-extrabold text-slate-900 dark:text-white">
+                    Academic & Eligibility Profile
+                  </h2>
+                  <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                    Every save automatically recalculates your deterministic eligibility across all visible campus notices and opportunities.
+                  </p>
+                </div>
+                {profileLoading && (
+                  <span className="text-[11px] font-medium text-indigo-600 dark:text-indigo-400">
+                    Loading profile...
+                  </span>
+                )}
+              </div>
+
+              {profileLoadError && (
+                <div
+                  role="alert"
+                  className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-700 dark:border-red-500/30 dark:bg-red-500/10 dark:text-red-200"
+                >
+                  <span>{profileLoadError}</span>
+                  <button
+                    type="button"
+                    onClick={loadProfile}
+                    className="rounded-lg border border-red-300 bg-white px-3 py-1 font-bold text-red-700 hover:bg-red-50 dark:border-red-500/40 dark:bg-red-500/15 dark:text-red-200"
+                  >
+                    Retry
+                  </button>
+                </div>
+              )}
 
               <form onSubmit={handleSaveProfile} className="mt-5 grid gap-4 sm:grid-cols-2">
                 <div>
-                  <label className="mb-1 block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                  <label htmlFor="sp-full-name" className="mb-1 block text-xs font-semibold text-slate-700 dark:text-slate-300">
                     Full Name
                   </label>
                   <input
+                    id="sp-full-name"
                     type="text"
                     required
                     value={profileForm.full_name}
@@ -1300,10 +1604,11 @@ export default function StudentPortal({
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                  <label htmlFor="sp-student-id" className="mb-1 block text-xs font-semibold text-slate-700 dark:text-slate-300">
                     Enrollment / Roll ID
                   </label>
                   <input
+                    id="sp-student-id"
                     type="text"
                     value={profileForm.student_identifier}
                     onChange={(e) =>
@@ -1313,10 +1618,11 @@ export default function StudentPortal({
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                  <label htmlFor="sp-degree" className="mb-1 block text-xs font-semibold text-slate-700 dark:text-slate-300">
                     Degree
                   </label>
                   <input
+                    id="sp-degree"
                     type="text"
                     required
                     value={profileForm.degree}
@@ -1325,10 +1631,11 @@ export default function StudentPortal({
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                  <label htmlFor="sp-branch" className="mb-1 block text-xs font-semibold text-slate-700 dark:text-slate-300">
                     Branch / Department
                   </label>
                   <input
+                    id="sp-branch"
                     type="text"
                     required
                     value={profileForm.branch}
@@ -1337,10 +1644,11 @@ export default function StudentPortal({
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                  <label htmlFor="sp-grad-year" className="mb-1 block text-xs font-semibold text-slate-700 dark:text-slate-300">
                     Graduation Year
                   </label>
                   <input
+                    id="sp-grad-year"
                     type="number"
                     required
                     value={profileForm.graduation_year}
@@ -1352,10 +1660,11 @@ export default function StudentPortal({
                 </div>
                 <div className="grid grid-cols-2 gap-2">
                   <div>
-                    <label className="mb-1 block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                    <label htmlFor="sp-cgpa" className="mb-1 block text-xs font-semibold text-slate-700 dark:text-slate-300">
                       CGPA / CPI
                     </label>
                     <input
+                      id="sp-cgpa"
                       type="number"
                       step="0.01"
                       required
@@ -1365,10 +1674,11 @@ export default function StudentPortal({
                     />
                   </div>
                   <div>
-                    <label className="mb-1 block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                    <label htmlFor="sp-scale" className="mb-1 block text-xs font-semibold text-slate-700 dark:text-slate-300">
                       Scale
                     </label>
                     <select
+                      id="sp-scale"
                       value={profileForm.grading_scale}
                       onChange={(e) =>
                         setProfileForm({ ...profileForm, grading_scale: e.target.value })
@@ -1381,10 +1691,11 @@ export default function StudentPortal({
                   </div>
                 </div>
                 <div>
-                  <label className="mb-1 block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                  <label htmlFor="sp-active-backlogs" className="mb-1 block text-xs font-semibold text-slate-700 dark:text-slate-300">
                     Active Backlogs
                   </label>
                   <input
+                    id="sp-active-backlogs"
                     type="number"
                     min="0"
                     value={profileForm.active_backlogs}
@@ -1395,10 +1706,11 @@ export default function StudentPortal({
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                  <label htmlFor="sp-hist-backlogs" className="mb-1 block text-xs font-semibold text-slate-700 dark:text-slate-300">
                     Historical Backlogs (optional)
                   </label>
                   <input
+                    id="sp-hist-backlogs"
                     type="number"
                     min="0"
                     value={profileForm.historical_backlogs}
@@ -1409,10 +1721,11 @@ export default function StudentPortal({
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                  <label htmlFor="sp-class10" className="mb-1 block text-xs font-semibold text-slate-700 dark:text-slate-300">
                     Class 10 Percentage (optional)
                   </label>
                   <input
+                    id="sp-class10"
                     type="number"
                     step="0.1"
                     min="0"
@@ -1425,10 +1738,11 @@ export default function StudentPortal({
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                  <label htmlFor="sp-class12" className="mb-1 block text-xs font-semibold text-slate-700 dark:text-slate-300">
                     Class 12 Percentage (optional)
                   </label>
                   <input
+                    id="sp-class12"
                     type="number"
                     step="0.1"
                     min="0"
@@ -1441,10 +1755,11 @@ export default function StudentPortal({
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                  <label htmlFor="sp-gap-years" className="mb-1 block text-xs font-semibold text-slate-700 dark:text-slate-300">
                     Education Gap Years (optional)
                   </label>
                   <input
+                    id="sp-gap-years"
                     type="number"
                     min="0"
                     max="20"
@@ -1456,10 +1771,11 @@ export default function StudentPortal({
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                  <label htmlFor="sp-phone" className="mb-1 block text-xs font-semibold text-slate-700 dark:text-slate-300">
                     Phone Number (optional)
                   </label>
                   <input
+                    id="sp-phone"
                     type="tel"
                     value={profileForm.phone_number}
                     onChange={(e) =>
@@ -1513,6 +1829,7 @@ export default function StudentPortal({
                   <input
                     type="password"
                     required
+                    aria-label="Current password"
                     value={curPass}
                     onChange={(e) => setCurPass(e.target.value)}
                     placeholder="Current password"
@@ -1521,6 +1838,7 @@ export default function StudentPortal({
                   <input
                     type="password"
                     required
+                    aria-label="New strong password"
                     value={newPass}
                     onChange={(e) => setNewPass(e.target.value)}
                     placeholder="New strong password (8+ chars, mixed case, digit, symbol)"
@@ -1528,9 +1846,10 @@ export default function StudentPortal({
                   />
                   <button
                     type="submit"
-                    className="rounded-xl bg-indigo-600 px-4 py-2 text-xs font-bold text-white hover:bg-indigo-700"
+                    disabled={passwordSaving}
+                    className="rounded-xl bg-indigo-600 px-4 py-2 text-xs font-bold text-white hover:bg-indigo-700 disabled:opacity-50"
                   >
-                    Update Password
+                    {passwordSaving ? "Updating..." : "Update Password"}
                   </button>
                 </form>
               </div>
@@ -1555,6 +1874,7 @@ export default function StudentPortal({
                     <input
                       type="password"
                       required
+                      aria-label="Confirm your password to deactivate"
                       value={deactPass}
                       onChange={(e) => setDeactPass(e.target.value)}
                       placeholder="Confirm your password"
@@ -1562,9 +1882,10 @@ export default function StudentPortal({
                     />
                     <button
                       type="submit"
-                      className="rounded-xl bg-red-600 px-4 py-2 text-xs font-bold text-white hover:bg-red-700"
+                      disabled={deactivating}
+                      className="rounded-xl bg-red-600 px-4 py-2 text-xs font-bold text-white hover:bg-red-700 disabled:opacity-50"
                     >
-                      Confirm Deactivate
+                      {deactivating ? "Deactivating..." : "Confirm Deactivate"}
                     </button>
                   </form>
                 )}

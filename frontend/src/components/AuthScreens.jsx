@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { ArrowLeft, Moon, Sun } from "lucide-react";
 import BrandLogo from "./BrandLogo.jsx";
 import {
@@ -8,6 +8,7 @@ import {
   fetchCurrentUser,
   fetchInstitutions,
   forgotPassword,
+  isAbortError,
   loginUser,
   registerStudent,
   resendEmailOtp,
@@ -156,6 +157,8 @@ export default function AuthScreens({
     initialMode === "officer_demo"
   );
   const [institutions, setInstitutions] = useState([]);
+  const [institutionsLoading, setInstitutionsLoading] = useState(false);
+  const [institutionsError, setInstitutionsError] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(sessionMessage || "");
   const [notice, setNotice] = useState("");
@@ -241,19 +244,42 @@ export default function AuthScreens({
   const [resetNewPass, setResetNewPass] = useState("");
   const [resetConfirmPass, setResetConfirmPass] = useState("");
 
-  useEffect(() => {
-    fetchInstitutions()
-      .then((res) => {
-        const list = Array.isArray(res?.items) ? res.items : [];
-        setInstitutions(list);
-        if (list.length > 0) {
-          setRegInstCode((prev) => prev || list[0].institution_code);
-        }
-      })
-      .catch(() => {
-        setInstitutions([]);
-      });
+  const loadInstitutions = useCallback(async ({ signal } = {}) => {
+    setInstitutionsLoading(true);
+    setInstitutionsError("");
+    try {
+      const res = await fetchInstitutions({ signal });
+      if (signal?.aborted) return;
+      const list = Array.isArray(res?.items) ? res.items : [];
+      setInstitutions(list);
+      if (list.length > 0) {
+        setRegInstCode((prev) => prev || list[0].institution_code);
+      }
+    } catch (err) {
+      if (isAbortError(err)) return;
+      setInstitutions([]);
+      setInstitutionsError("Could not load institution list. You can retry or enter your code.");
+    } finally {
+      if (!signal?.aborted) setInstitutionsLoading(false);
+    }
   }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    loadInstitutions({ signal: controller.signal });
+    return () => controller.abort();
+  }, [loadInstitutions]);
+
+  useEffect(() => {
+    if (!showCancelConfirm) return undefined;
+    const onKeyDown = (event) => {
+      if (event.key === "Escape" && !cancelLoading) {
+        setShowCancelConfirm(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [showCancelConfirm, cancelLoading]);
 
   // Countdown timers for OTP expiry & resend cooldown
   useEffect(() => {
@@ -957,9 +983,26 @@ export default function AuthScreens({
                   value={regInstCode}
                   onChange={(e) => setRegInstCode(e.target.value)}
                   required
-                  placeholder="Enter institution code (e.g. PP-DEMO)"
+                  placeholder={
+                    institutionsLoading
+                      ? "Loading institutions..."
+                      : "Enter institution code (e.g. PP-DEMO)"
+                  }
                   className="w-full rounded-xl border border-slate-700 bg-[#0a1221] px-3.5 py-2.5 text-sm text-white focus:border-indigo-500 focus:outline-none"
                 />
+              )}
+              {institutionsError && (
+                <div className="mt-1.5 flex items-center justify-between gap-2 text-[11px] text-amber-300">
+                  <span>{institutionsError}</span>
+                  <button
+                    type="button"
+                    disabled={institutionsLoading}
+                    onClick={() => loadInstitutions()}
+                    className="shrink-0 font-bold underline hover:text-amber-200 disabled:opacity-50"
+                  >
+                    {institutionsLoading ? "Retrying..." : "Retry"}
+                  </button>
+                </div>
               )}
             </div>
 

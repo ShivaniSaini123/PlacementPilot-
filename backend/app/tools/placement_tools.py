@@ -20,6 +20,7 @@ from app.tools.database_tools import (
 from app.tools.eligibility_engine import (
     BRANCH_ALIASES,
     evaluate_branch_rule,
+    is_degree_eligible,
     normalize_branch_name,
     normalize_degree_name,
 )
@@ -253,15 +254,19 @@ class CheckEligibilityTool(BaseTool):
                 )
             else:
                 cleaned_degree = " ".join(arguments.student_degree.strip().split())
-                normalized_degrees = {
-                    " ".join(d.strip().lower().split()) for d in arguments.eligible_degrees
-                }
-                degree_passed = cleaned_degree.lower() in normalized_degrees
-                degree_explanation = (
-                    f"Student degree '{cleaned_degree}' is included in eligible degrees ({required_degrees_text})."
-                    if degree_passed
-                    else f"Student degree '{cleaned_degree}' is not in eligible degrees ({required_degrees_text})."
-                )
+                degree_passed, via_equiv = is_degree_eligible(cleaned_degree, arguments.eligible_degrees)
+                if degree_passed and via_equiv:
+                    degree_explanation = (
+                        f"Student degree '{cleaned_degree}' is accepted as equivalent to eligible degrees ({required_degrees_text})."
+                    )
+                elif degree_passed:
+                    degree_explanation = (
+                        f"Student degree '{cleaned_degree}' is included in eligible degrees ({required_degrees_text})."
+                    )
+                else:
+                    degree_explanation = (
+                        f"Student degree '{cleaned_degree}' is not in eligible degrees ({required_degrees_text})."
+                    )
                 checked_conditions.append(
                     ConditionCheck(
                         rule="eligible_degree",

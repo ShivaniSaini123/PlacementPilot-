@@ -435,20 +435,78 @@ def is_unrelated_non_software_role(title: str, description: Optional[str] = None
     return False
 
 
+_GENERIC_LOCATION_KEYS = frozenset(
+    {"", "india", "remote", "anywhere", "worldwide", "not specified", "global"}
+)
+_EMPTY_PLACEHOLDER_VALUES = frozenset({"", "not specified", "not disclosed", "unknown"})
+
+
+def _merge_duplicate_job_metadata(
+    winner: Dict[str, Any],
+    loser: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Preserve winner attribution while backfilling missing metadata from duplicate listings."""
+    merged = dict(winner)
+    for key in ("salary", "location", "description", "employment_type", "updated_at", "url", "job_id", "company"):
+        cur = merged.get(key)
+        other = loser.get(key)
+        cur_empty = cur is None or str(cur).strip().lower() in _EMPTY_PLACEHOLDER_VALUES
+        other_present = other is not None and str(other).strip().lower() not in _EMPTY_PLACEHOLDER_VALUES
+        if cur_empty and other_present:
+            merged[key] = other
+
+    # Backfill parsed compensation fields only when winner lacks compensation info
+    if str(merged.get("compensation_type") or "unknown") == "unknown" and str(loser.get("compensation_type") or "unknown") != "unknown":
+        for ck in (
+            "compensation_type",
+            "compensation_period",
+            "monthly_inr_min",
+            "monthly_inr_max",
+            "annual_inr_min",
+            "annual_inr_max",
+            "compensation_display",
+        ):
+            if loser.get(ck) is not None:
+                merged[ck] = loser.get(ck)
+
+    # Merge technologies preserving order without duplicates (cap at 10)
+    win_techs = [t for t in (merged.get("technologies") or []) if t]
+    lose_techs = [t for t in (loser.get("technologies") or []) if t]
+    if lose_techs:
+        seen_t = {str(t).lower() for t in win_techs}
+        for t in lose_techs:
+            tl = str(t).lower()
+            if tl not in seen_t:
+                win_techs.append(t)
+                seen_t.add(tl)
+        merged["technologies"] = win_techs[:10]
+
+    return merged
+
+
 def deduplicate_jobs(jobs: Sequence[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], int]:
-    """Deduplicate repeated listings across aggregators by canonical URL, (company, title, location), or (company, title)."""
+    """Deduplicate repeated listings across aggregators while keeping distinct city openings separate.
+
+    Matching rules:
+    1. Exact canonical URL match (after stripping tracking query parameters).
+    2. Exact (company, title, non-empty location) match.
+    3. Exact (company, title) match ONLY when at least one listing has a missing/generic location.
+    """
     deduped: List[Dict[str, Any]] = []
     url_to_idx: Dict[str, int] = {}
     company_title_loc_to_idx: Dict[Tuple[str, str, str], int] = {}
-    company_title_to_idx: Dict[Tuple[str, str], int] = {}
+    company_title_indices: Dict[Tuple[str, str], List[int]] = {}
     removed = 0
 
     for job in jobs:
         if not isinstance(job, dict):
             continue
+        title_str = str(job.get("title") or "").strip()
+        if not title_str:
+            continue
         norm_url = normalize_job_url(job.get("url"))
         norm_company = _normalize_key_text(job.get("company"))
-        norm_title = _normalize_key_text(job.get("title"))
+        norm_title = _normalize_key_text(title_str)
         norm_loc = _normalize_key_text(job.get("location"))
 
         existing_idx: Optional[int] = None
@@ -461,21 +519,34 @@ def deduplicate_jobs(jobs: Sequence[Dict[str, Any]]) -> Tuple[List[Dict[str, Any
             and (norm_company, norm_title, norm_loc) in company_title_loc_to_idx
         ):
             existing_idx = company_title_loc_to_idx[(norm_company, norm_title, norm_loc)]
-        elif norm_company and norm_title and (norm_company, norm_title) in company_title_to_idx:
-            existing_idx = company_title_to_idx[(norm_company, norm_title)]
+        elif norm_company and norm_title and (norm_company, norm_title) in company_title_indices:
+            for cand_idx in company_title_indices[(norm_company, norm_title)]:
+                prior_loc = _normalize_key_text(deduped[cand_idx].get("location"))
+                if norm_loc in _GENERIC_LOCATION_KEYS or prior_loc in _GENERIC_LOCATION_KEYS or norm_loc == prior_loc:
+                    existing_idx = cand_idx
+                    break
 
         if existing_idx is not None:
             removed += 1
-            if _job_richness_score(job) > _job_richness_score(deduped[existing_idx]):
-                deduped[existing_idx] = job
+            prior_job = deduped[existing_idx]
+            if _job_richness_score(job) > _job_richness_score(prior_job):
+                merged = _merge_duplicate_job_metadata(job, prior_job)
+            else:
+                merged = _merge_duplicate_job_metadata(prior_job, job)
+            deduped[existing_idx] = merged
+            if norm_url:
+                url_to_idx[norm_url] = existing_idx
+            merged_loc = _normalize_key_text(merged.get("location"))
+            if norm_company and norm_title and merged_loc:
+                company_title_loc_to_idx[(norm_company, norm_title, merged_loc)] = existing_idx
             continue
 
         new_idx = len(deduped)
-        deduped.append(job)
+        deduped.append(dict(job))
         if norm_url:
             url_to_idx[norm_url] = new_idx
         if norm_company and norm_title:
-            company_title_to_idx[(norm_company, norm_title)] = new_idx
+            company_title_indices.setdefault((norm_company, norm_title), []).append(new_idx)
             if norm_loc:
                 company_title_loc_to_idx[(norm_company, norm_title, norm_loc)] = new_idx
 

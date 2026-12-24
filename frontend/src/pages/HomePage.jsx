@@ -1,14 +1,30 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import ChatWorkspace from "../components/ChatWorkspace.jsx";
-import NoticeIntelligenceHub from "../components/NoticeIntelligenceHub.jsx";
-import OpportunitiesHub from "../components/OpportunitiesHub.jsx";
-import StudentDashboard from "../components/StudentDashboard.jsx";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import {
   fetchAgentRunDetail,
   fetchAgentRuns,
   fetchHealth,
   runAgentGoal,
 } from "../services/agentApi.js";
+
+const ChatWorkspace = lazy(() => import("../components/ChatWorkspace.jsx"));
+const NoticeIntelligenceHub = lazy(() =>
+  import("../components/NoticeIntelligenceHub.jsx")
+);
+const OpportunitiesHub = lazy(() => import("../components/OpportunitiesHub.jsx"));
+const StudentDashboard = lazy(() => import("../components/StudentDashboard.jsx"));
+
+function TabFallback() {
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      className="flex items-center justify-center rounded-2xl border border-slate-800 bg-[#101a2d] py-16 text-sm text-slate-400"
+    >
+      <div className="mr-3 h-4 w-4 animate-spin rounded-full border-2 border-indigo-400 border-t-transparent" />
+      Loading workspace module...
+    </div>
+  );
+}
 
 const SAMPLE_PROFILE = {
   cgpa: "8.29",
@@ -620,16 +636,24 @@ export default function HomePage({ authIdentity = null, onLogout = null }) {
 
       <div className="mx-auto max-w-7xl px-5 py-7 sm:px-8">
         {activeTab === "dashboard" ? (
-          <StudentDashboard
-            authIdentity={authIdentity}
-            onNavigateTab={setActiveTab}
-          />
+          <Suspense fallback={<TabFallback />}>
+            <StudentDashboard
+              authIdentity={authIdentity}
+              onNavigateTab={setActiveTab}
+            />
+          </Suspense>
         ) : activeTab === "chat" ? (
-          <ChatWorkspace />
+          <Suspense fallback={<TabFallback />}>
+            <ChatWorkspace />
+          </Suspense>
         ) : activeTab === "notices" ? (
-          <NoticeIntelligenceHub />
+          <Suspense fallback={<TabFallback />}>
+            <NoticeIntelligenceHub />
+          </Suspense>
         ) : activeTab === "opportunities" ? (
-          <OpportunitiesHub />
+          <Suspense fallback={<TabFallback />}>
+            <OpportunitiesHub />
+          </Suspense>
         ) : (
           <>
         <section className="mb-8">

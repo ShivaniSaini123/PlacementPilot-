@@ -51,6 +51,38 @@ def _criterion_row(
     }
 
 
+def _resolve_active_eligibility_conflicts(
+    elig_sec: Dict[str, Any],
+    raw_conflicts: Sequence[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Return unresolved eligibility conflicts, respecting manually Confirmed field reviews."""
+    active: List[Dict[str, Any]] = []
+    seen_fields = set()
+    for conflict in raw_conflicts:
+        field_path = str(conflict.get("field") or "")
+        if not field_path.startswith("eligibility."):
+            continue
+        field_key = field_path.split(".", 1)[1]
+        meta = elig_sec.get(field_key)
+        if isinstance(meta, dict) and meta.get("status") == "Confirmed":
+            continue
+        active.append(conflict)
+        seen_fields.add(field_path)
+
+    for field_key, meta in elig_sec.items():
+        field_path = f"eligibility.{field_key}"
+        if isinstance(meta, dict) and meta.get("status") == "Conflicting" and field_path not in seen_fields:
+            active.append(
+                {
+                    "field": field_path,
+                    "label": field_key.replace("_", " ").title(),
+                    "reason": f"Conflicting values detected for {field_key.replace('_', ' ')}.",
+                    "sources": [],
+                }
+            )
+    return active
+
+
 def evaluate_notice_against_profile(
     notice: PlacementNoticeRecord,
     profile: Optional[StudentProfileRecord],
@@ -69,7 +101,7 @@ def evaluate_notice_against_profile(
     structured = notice.structured_data or {}
     elig_sec = structured.get("eligibility") or {}
     conflicts = list(notice.conflicts or [])
-    elig_conflicts = [c for c in conflicts if str(c.get("field") or "").startswith("eligibility.")]
+    elig_conflicts = _resolve_active_eligibility_conflicts(elig_sec, conflicts)
 
     if profile is None and not override_branch:
         return {
@@ -111,20 +143,40 @@ def evaluate_notice_against_profile(
     degree_meta = _field_meta(elig_sec, "degree_requirements")
     other_cond_meta = _field_meta(elig_sec, "other_conditions")
 
-    eligible_branches = branch_meta.get("value") if isinstance(branch_meta.get("value"), list) else None
-    excluded_branches = excl_meta.get("value") if isinstance(excl_meta.get("value"), list) else None
-    all_eng = bool(all_eng_meta.get("value"))
-    circuital_only = bool(circ_meta.get("value"))
+    branch_conflicting = branch_meta.get("status") == "Conflicting"
+    degree_conflicting = degree_meta.get("status") == "Conflicting"
+    grad_conflicting = grad_meta.get("status") == "Conflicting"
+    cgpa_conflicting = (
+        cgpa_meta.get("status") == "Conflicting" or cgpa_scale_meta.get("status") == "Conflicting"
+    )
+    backlog_conflicting = backlog_meta.get("status") == "Conflicting"
+
+    eligible_branches = (
+        branch_meta.get("value")
+        if isinstance(branch_meta.get("value"), list) and not branch_conflicting
+        else None
+    )
+    excluded_branches = (
+        excl_meta.get("value")
+        if isinstance(excl_meta.get("value"), list) and excl_meta.get("status") != "Conflicting"
+        else None
+    )
+    all_eng = bool(all_eng_meta.get("value")) and not branch_conflicting and all_eng_meta.get("status") != "Conflicting"
+    circuital_only = bool(circ_meta.get("value")) and not branch_conflicting and circ_meta.get("status") != "Conflicting"
 
     raw_cgpa = cgpa_meta.get("value")
-    req_cgpa = float(raw_cgpa) if raw_cgpa is not None and cgpa_meta.get("status") != "Conflicting" else None
-    req_scale = str(cgpa_scale_meta.get("value") or "10.0")
+    req_cgpa = float(raw_cgpa) if raw_cgpa is not None and not cgpa_conflicting else None
+    if cgpa_scale_meta.get("status") == "Conflicting":
+        req_scale: Optional[str] = "conflicting"
+    else:
+        raw_req_scale = cgpa_scale_meta.get("value")
+        req_scale = str(raw_req_scale) if raw_req_scale is not None else None
 
     raw_deg_pct = deg_pct_meta.get("value")
     req_deg_pct = float(raw_deg_pct) if raw_deg_pct is not None and deg_pct_meta.get("status") != "Conflicting" else None
 
     raw_backlogs = backlog_meta.get("value")
-    req_backlogs = int(raw_backlogs) if raw_backlogs is not None and backlog_meta.get("status") != "Conflicting" else None
+    req_backlogs = int(raw_backlogs) if raw_backlogs is not None and not backlog_conflicting else None
 
     raw_hist_bl = hist_backlog_meta.get("value")
     req_hist_bl = int(raw_hist_bl) if raw_hist_bl is not None and hist_backlog_meta.get("status") != "Conflicting" else None
@@ -139,10 +191,16 @@ def evaluate_notice_against_profile(
     req_gap = int(raw_gap) if raw_gap is not None and edu_gap_meta.get("status") != "Conflicting" else None
 
     raw_degrees = degree_meta.get("value")
-    req_degrees = raw_degrees if isinstance(raw_degrees, list) and raw_degrees else None
+    req_degrees = (
+        raw_degrees if isinstance(raw_degrees, list) and raw_degrees and not degree_conflicting else None
+    )
 
     raw_years = grad_meta.get("value")
-    req_years = [int(y) for y in raw_years] if isinstance(raw_years, list) and raw_years else None
+    req_years = (
+        [int(y) for y in raw_years]
+        if isinstance(raw_years, list) and raw_years and not grad_conflicting
+        else None
+    )
 
     raw_other_conds = other_cond_meta.get("value")
     extra_conds = [
@@ -186,7 +244,19 @@ def evaluate_notice_against_profile(
     missing_core: List[str] = []
 
     # 1. Branch row
-    if "eligible_branch" in by_rule:
+    if branch_conflicting:
+        missing_core.append("Conflicting eligible branch rules found in notice.")
+        criteria_rows.append(
+            _criterion_row(
+                criterion="Branch",
+                requirement="Conflicting values in notice",
+                student_value=student_branch or "Not provided",
+                result="Conflicting",
+                explanation="Multiple conflicting branch rules were found; human clarification is required.",
+                meta=branch_meta,
+            )
+        )
+    elif "eligible_branch" in by_rule:
         c = by_rule["eligible_branch"]
         criteria_rows.append(
             _criterion_row(
@@ -195,6 +265,31 @@ def evaluate_notice_against_profile(
                 student_value=c["student_value"],
                 result="Passed" if c["passed"] else "Failed",
                 explanation=c["explanation"],
+                meta=branch_meta if branch_meta.get("source_text") else (all_eng_meta if all_eng else circ_meta),
+            )
+        )
+    elif all_eng or circuital_only or eligible_branches:
+        branch_missing_msgs = [
+            m for m in engine_res.get("missing_information", []) if "branch" in m.lower()
+        ]
+        branch_expl = (
+            branch_missing_msgs[0]
+            if branch_missing_msgs
+            else f"Needs clarification: Student branch '{student_branch or 'Not provided'}' could not be matched conclusively."
+        )
+        req_branch_label = (
+            "All Engineering Branches"
+            if all_eng
+            else ("Circuital Branches" if circuital_only else ", ".join(eligible_branches or []))
+        )
+        missing_core.append(branch_expl)
+        criteria_rows.append(
+            _criterion_row(
+                criterion="Branch",
+                requirement=req_branch_label,
+                student_value=student_branch or "Not provided",
+                result="Unknown",
+                explanation=branch_expl,
                 meta=branch_meta if branch_meta.get("source_text") else (all_eng_meta if all_eng else circ_meta),
             )
         )
@@ -212,7 +307,19 @@ def evaluate_notice_against_profile(
         )
 
     # 2. Degree row
-    if "eligible_degree" in by_rule:
+    if degree_conflicting:
+        missing_core.append("Conflicting degree requirements found in notice.")
+        criteria_rows.append(
+            _criterion_row(
+                criterion="Degree",
+                requirement="Conflicting values in notice",
+                student_value=student_degree or "Not set on profile",
+                result="Conflicting",
+                explanation="Multiple conflicting degree requirements were found; human clarification is required.",
+                meta=degree_meta,
+            )
+        )
+    elif "eligible_degree" in by_rule:
         c = by_rule["eligible_degree"]
         criteria_rows.append(
             _criterion_row(
@@ -237,7 +344,19 @@ def evaluate_notice_against_profile(
         )
 
     # 3. Graduation Year row
-    if "graduation_year" in by_rule:
+    if grad_conflicting:
+        missing_core.append("Conflicting graduation year rules found in notice.")
+        criteria_rows.append(
+            _criterion_row(
+                criterion="Graduation year",
+                requirement="Conflicting values in notice",
+                student_value=str(student_grad_year) if student_grad_year else "Not set",
+                result="Conflicting",
+                explanation="Multiple conflicting graduation years were found; human clarification is required.",
+                meta=grad_meta,
+            )
+        )
+    elif "graduation_year" in by_rule:
         c = by_rule["graduation_year"]
         criteria_rows.append(
             _criterion_row(
@@ -274,16 +393,16 @@ def evaluate_notice_against_profile(
         )
 
     # 4. CGPA row
-    if cgpa_meta.get("status") == "Conflicting":
+    if cgpa_conflicting:
         missing_core.append("Conflicting CGPA cutoffs found across notice sources.")
         criteria_rows.append(
             _criterion_row(
                 criterion="CGPA",
                 requirement="Conflicting values in notice",
-                student_value=f"{student_cgpa:.2f}" if student_cgpa is not None else "Not set",
+                student_value=f"{student_cgpa:.2f} ({student_grading_scale} scale)" if student_cgpa is not None else "Not set",
                 result="Conflicting",
-                explanation="Multiple conflicting CGPA cutoffs were found; human clarification is required.",
-                meta=cgpa_meta,
+                explanation="Multiple conflicting CGPA cutoffs or grading scales were found; human clarification is required.",
+                meta=cgpa_meta if cgpa_meta.get("status") == "Conflicting" else cgpa_scale_meta,
             )
         )
     elif "minimum_cgpa" in by_rule:
@@ -298,13 +417,33 @@ def evaluate_notice_against_profile(
                 meta=cgpa_meta,
             )
         )
+    elif req_cgpa is not None:
+        cgpa_missing_msgs = [
+            m for m in engine_res.get("missing_information", []) if "cgpa" in m.lower() or "scale" in m.lower()
+        ]
+        scale_note = f" ({req_scale} scale)" if req_scale else " (scale unspecified)"
+        cgpa_expl = (
+            cgpa_missing_msgs[0]
+            if cgpa_missing_msgs
+            else f"Needs clarification: Opportunity specifies CGPA >= {req_cgpa:.2f}{scale_note}, but comparison could not be completed safely."
+        )
+        criteria_rows.append(
+            _criterion_row(
+                criterion="CGPA",
+                requirement=f">= {req_cgpa:.2f}{scale_note}",
+                student_value=f"{student_cgpa:.2f} ({student_grading_scale} scale)" if student_cgpa is not None else "Not set",
+                result="Unknown",
+                explanation=cgpa_expl,
+                meta=cgpa_meta,
+            )
+        )
     else:
         missing_core.append("Minimum CGPA cutoff is not specified in the notice.")
         criteria_rows.append(
             _criterion_row(
                 criterion="CGPA",
                 requirement="Not specified",
-                student_value=f"{student_cgpa:.2f}" if student_cgpa is not None else "Not set",
+                student_value=f"{student_cgpa:.2f} ({student_grading_scale} scale)" if student_cgpa is not None else "Not set",
                 result="Unknown",
                 explanation="The notice does not specify a CGPA cutoff, so CGPA eligibility cannot be confirmed.",
                 meta=cgpa_meta,
@@ -312,7 +451,7 @@ def evaluate_notice_against_profile(
         )
 
     # 5. Backlogs row
-    if backlog_meta.get("status") == "Conflicting":
+    if backlog_conflicting:
         missing_core.append("Conflicting backlog rules found in notice.")
         criteria_rows.append(
             _criterion_row(
@@ -336,15 +475,53 @@ def evaluate_notice_against_profile(
                 meta=backlog_meta,
             )
         )
-    else:
-        missing_core.append("Active backlog policy is not specified in the notice.")
+    elif req_backlogs is not None:
+        criteria_rows.append(
+            _criterion_row(
+                criterion="Backlogs",
+                requirement="No active backlogs" if req_backlogs == 0 else f"<= {req_backlogs}",
+                student_value="Not set on profile",
+                result="Unknown",
+                explanation=f"Needs profile update: Student active backlog count is missing (allowed: <= {req_backlogs}).",
+                meta=backlog_meta,
+            )
+        )
+    elif student_backlogs == 0:
         criteria_rows.append(
             _criterion_row(
                 criterion="Backlogs",
                 requirement="Not specified",
-                student_value="None (0)" if student_backlogs == 0 else (str(student_backlogs) if student_backlogs is not None else "Not set"),
+                student_value="None (0)",
+                result="Not Required",
+                explanation="The notice does not specify an active backlog limit, and the student has 0 active backlogs.",
+                meta=backlog_meta,
+            )
+        )
+    elif student_backlogs is not None and student_backlogs > 0:
+        missing_core.append(
+            f"Active backlog policy is not specified in the notice, and student currently has {student_backlogs} active backlog(s)."
+        )
+        criteria_rows.append(
+            _criterion_row(
+                criterion="Backlogs",
+                requirement="Not specified",
+                student_value=str(student_backlogs),
                 result="Unknown",
-                explanation="The notice does not specify an active backlog restriction.",
+                explanation="The notice does not specify whether active backlogs are permitted; clarification is required.",
+                meta=backlog_meta,
+            )
+        )
+    else:
+        missing_core.append(
+            "Active backlog policy is not specified in the notice and student active backlog count is not set."
+        )
+        criteria_rows.append(
+            _criterion_row(
+                criterion="Backlogs",
+                requirement="Not specified",
+                student_value="Not set",
+                result="Unknown",
+                explanation="Neither the notice backlog policy nor student active backlog count is provided.",
                 meta=backlog_meta,
             )
         )
@@ -358,7 +535,19 @@ def evaluate_notice_against_profile(
         ("minimum_percentage", "Degree percentage", req_deg_pct, None, deg_pct_meta, lambda r: f">= {r:g}%"),
     )
     for rule_key, label, req_val, stu_val, meta_obj, fmt_req in extended_rule_specs:
-        if rule_key in by_rule:
+        if meta_obj.get("status") == "Conflicting":
+            missing_core.append(f"Conflicting {label.lower()} rules found in notice.")
+            criteria_rows.append(
+                _criterion_row(
+                    criterion=label,
+                    requirement="Conflicting values in notice",
+                    student_value="Not set on profile" if stu_val is None else str(stu_val),
+                    result="Conflicting",
+                    explanation=f"Multiple conflicting {label.lower()} values were found; human clarification is required.",
+                    meta=meta_obj,
+                )
+            )
+        elif rule_key in by_rule:
             c = by_rule[rule_key]
             criteria_rows.append(
                 _criterion_row(
@@ -397,17 +586,17 @@ def evaluate_notice_against_profile(
         verdict = "not_eligible"
         reasons = "; ".join(r["explanation"] for r in failed_rows)
         explanation = f"Not eligible: {reasons}"
+    elif elig_conflicts:
+        verdict = "needs_clarification"
+        explanation = (
+            "Needs clarification: conflicting eligibility criteria exist in the notice and must "
+            "be resolved before confirming eligibility."
+        )
     elif not passed_rows:
         verdict = "unknown"
         explanation = (
             "Eligibility is unknown because the notice does not contain verifiable structured "
             "eligibility criteria (branch, CGPA, graduation year, or backlog policy)."
-        )
-    elif elig_conflicts:
-        verdict = "needs_clarification"
-        explanation = (
-            "Needs clarification: the student passes non-conflicting checks, but conflicting "
-            "eligibility criteria exist in the notice and must be resolved before confirming eligibility."
         )
     elif missing_core or profile_missing:
         verdict = "needs_clarification"

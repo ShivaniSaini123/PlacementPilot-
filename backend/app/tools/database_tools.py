@@ -2,8 +2,10 @@
 
 import hashlib
 import re
+import threading
+from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from pydantic import BaseModel, Field
 from sqlalchemy import func
@@ -537,6 +539,96 @@ class UpsertApplicationInput(ToolInput):
     notes: Optional[str] = Field(default=None, max_length=1000)
 
 
+TERMINAL_APPLICATION_STATUSES = frozenset(
+    {
+        ApplicationStatus.ACCEPTED.value,
+        ApplicationStatus.REJECTED.value,
+        ApplicationStatus.WITHDRAWN.value,
+    }
+)
+PRE_OFFER_APPLICATION_STATUSES = frozenset(
+    {
+        ApplicationStatus.INTERESTED.value,
+        ApplicationStatus.SAVED.value,
+        ApplicationStatus.APPLIED.value,
+        ApplicationStatus.ASSESSMENT_SCHEDULED.value,
+        ApplicationStatus.ASSESSMENT_COMPLETED.value,
+        ApplicationStatus.ONLINE_ASSESSMENT.value,
+        ApplicationStatus.SHORTLISTED.value,
+        ApplicationStatus.INTERVIEW_SCHEDULED.value,
+        ApplicationStatus.INTERVIEW_COMPLETED.value,
+        ApplicationStatus.INTERVIEW.value,
+    }
+)
+
+_app_locks_guard = threading.Lock()
+_app_locks: Dict[Tuple[Optional[int], Optional[int]], Tuple[threading.Lock, int]] = {}
+
+
+def normalize_application_text(value: str) -> str:
+    """Collapse internal and surrounding whitespace for consistent deduplication."""
+    return " ".join((value or "").strip().split())
+
+
+def validate_application_status_transition(
+    current_status: str,
+    next_status: str,
+) -> Optional[str]:
+    """Validate transitions using canonical ApplicationStatus values without inventing statuses.
+
+    Returns an error message string if invalid, otherwise None.
+    """
+    if current_status == next_status:
+        return None
+    if current_status in TERMINAL_APPLICATION_STATUSES:
+        return (
+            f"Cannot transition application from terminal status "
+            f"'{current_status}' to '{next_status}'."
+        )
+    if (
+        current_status in PRE_OFFER_APPLICATION_STATUSES
+        and next_status == ApplicationStatus.ACCEPTED.value
+    ):
+        return (
+            "Cannot mark an application as 'Accepted' before receiving an "
+            "'Offered' or 'Offer' status."
+        )
+    return None
+
+
+@contextmanager
+def acquire_application_lock(
+    user_id: Optional[int],
+    institution_id: Optional[int],
+) -> Iterator[None]:
+    """Serialize in-process concurrent application upserts for the same student & institution."""
+    lock_key = (user_id, institution_id)
+    with _app_locks_guard:
+        entry = _app_locks.get(lock_key)
+        if entry is None:
+            lock = threading.Lock()
+            _app_locks[lock_key] = (lock, 1)
+        else:
+            lock, refcount = entry
+            _app_locks[lock_key] = (lock, refcount + 1)
+    acquired = False
+    try:
+        lock.acquire()
+        acquired = True
+        yield
+    finally:
+        if acquired:
+            lock.release()
+        with _app_locks_guard:
+            entry = _app_locks.get(lock_key)
+            if entry is not None:
+                cur_lock, refcount = entry
+                if refcount <= 1:
+                    _app_locks.pop(lock_key, None)
+                else:
+                    _app_locks[lock_key] = (cur_lock, refcount - 1)
+
+
 class UpsertApplicationTool(BaseTool):
     """Create or update a tracked application record in PostgreSQL."""
 
@@ -565,56 +657,71 @@ class UpsertApplicationTool(BaseTool):
         if url and not url.startswith(("http://", "https://")):
             raise ToolExecutionError("application_url must start with http:// or https://.")
 
-        company = arguments.company.strip()
-        role = arguments.role.strip()
+        company = normalize_application_text(arguments.company)
+        role = normalize_application_text(arguments.role)
+        if not company or len(role) < 2:
+            raise ToolExecutionError("Company and role must not be blank.")
+
+        existing: Optional[ApplicationRecord] = None
         try:
-            existing_q = self._db.query(ApplicationRecord).filter(
-                func.lower(ApplicationRecord.company) == company.lower(),
-                func.lower(ApplicationRecord.role) == role.lower(),
-            )
-            if self._user_id is not None:
-                existing_q = existing_q.filter(ApplicationRecord.user_id == self._user_id)
-            if self._institution_id is not None:
-                existing_q = existing_q.filter(ApplicationRecord.institution_id == self._institution_id)
-            existing = existing_q.first()
-            if existing is not None:
-                existing.status = arguments.status.value
-                if url is not None:
-                    existing.application_url = url
-                if arguments.deadline is not None:
-                    existing.deadline = arguments.deadline.strip() or None
-                if arguments.notes is not None:
-                    existing.notes = arguments.notes.strip() or None
-                existing.updated_at = datetime.now(timezone.utc)
-                record = existing
-                action = "updated"
-            else:
-                record = ApplicationRecord(
-                    user_id=self._user_id,
-                    institution_id=self._institution_id,
-                    company=company,
-                    role=role,
-                    status=arguments.status.value,
-                    application_url=url,
-                    deadline=arguments.deadline.strip() if arguments.deadline else None,
-                    notes=arguments.notes.strip() if arguments.notes else None,
+            with acquire_application_lock(self._user_id, self._institution_id):
+                existing_q = self._db.query(ApplicationRecord).filter(
+                    func.lower(ApplicationRecord.company) == company.lower(),
+                    func.lower(ApplicationRecord.role) == role.lower(),
                 )
-                self._db.add(record)
-                action = "created"
-            self._db.flush()
-            self._db.add(
-                ApplicationStatusEventRecord(
-                    application_pk=record.id,
-                    actor_user_id=self._user_id,
-                    status=arguments.status.value,
-                    notes=arguments.notes.strip() if arguments.notes else f"Application {action} via agent",
-                    source="agent",
+                if self._user_id is not None:
+                    existing_q = existing_q.filter(ApplicationRecord.user_id == self._user_id)
+                if self._institution_id is not None:
+                    existing_q = existing_q.filter(ApplicationRecord.institution_id == self._institution_id)
+                existing = existing_q.first()
+                if existing is not None:
+                    transition_err = validate_application_status_transition(
+                        existing.status,
+                        arguments.status.value,
+                    )
+                    if transition_err is not None:
+                        raise ToolExecutionError(transition_err)
+                    existing.status = arguments.status.value
+                    if url is not None:
+                        existing.application_url = url
+                    if arguments.deadline is not None:
+                        existing.deadline = arguments.deadline.strip() or None
+                    if arguments.notes is not None:
+                        existing.notes = arguments.notes.strip() or None
+                    existing.updated_at = datetime.now(timezone.utc)
+                    record = existing
+                    action = "updated"
+                else:
+                    record = ApplicationRecord(
+                        user_id=self._user_id,
+                        institution_id=self._institution_id,
+                        company=company,
+                        role=role,
+                        status=arguments.status.value,
+                        application_url=url,
+                        deadline=arguments.deadline.strip() if arguments.deadline else None,
+                        notes=arguments.notes.strip() if arguments.notes else None,
+                    )
+                    self._db.add(record)
+                    action = "created"
+                self._db.flush()
+                self._db.add(
+                    ApplicationStatusEventRecord(
+                        application_pk=record.id,
+                        actor_user_id=self._user_id,
+                        status=arguments.status.value,
+                        notes=arguments.notes.strip() if arguments.notes else f"Application {action} via agent",
+                        source="agent",
+                    )
                 )
-            )
-            self._db.commit()
-            self._db.refresh(record)
+                self._db.commit()
+                self._db.refresh(record)
+        except ToolExecutionError:
+            raise
         except SQLAlchemyError:
             self._db.rollback()
+            if existing is not None:
+                self._db.expire(existing)
             raise ToolExecutionError(
                 "Could not persist the application update to the database."
             ) from None

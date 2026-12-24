@@ -1,5 +1,6 @@
 """Conversational chat and persistent student profile API routes."""
 
+import logging
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 from uuid import uuid4
@@ -42,6 +43,7 @@ from app.services.notice_eligibility import (
 from app.services.search_history import persist_search_run
 from app.tools.placement_tools import create_default_tool_registry
 
+logger = logging.getLogger(__name__)
 router = APIRouter(tags=["Chat & Profile"])
 
 _JOOBLE_PLACEHOLDERS = frozenset(
@@ -205,8 +207,12 @@ def send_chat_message(
     injected_llm_client: Optional[BaseLLMClient] = Depends(get_chat_llm_client),
 ) -> ChatResponse:
     """Process one conversational turn strictly scoped to the authenticated user & institution."""
-    # 1. Load or create conversation session (isolated per authenticated user & institution)
-    conversation: Optional[ConversationRecord] = None
+    # 1. Load existing conversation or prepare deferred new conversation metadata
+    #    (deferring INSERT until final atomic commit so failed turns never leave orphans).
+    is_new_conversation = False
+    existing_conv_pk: Optional[int] = None
+    title_snippet = "New conversation"
+    existing_messages: List[ChatMessageRecord] = []
     if request.conversation_id:
         conversation = (
             db.query(ConversationRecord)
@@ -222,25 +228,14 @@ def send_chat_message(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Conversation not found.",
             )
+        conv_uuid = conversation.conversation_id
+        existing_conv_pk = conversation.id
+        existing_messages = list(conversation.messages)
     else:
-        title_snippet = request.message[:80].strip()
-        conversation = ConversationRecord(
-            user_id=auth.user_id,
-            institution_id=auth.institution_id,
-            conversation_id=str(uuid4()),
-            title=title_snippet or "New conversation",
-        )
-        db.add(conversation)
-        try:
-            db.flush()
-        except SQLAlchemyError:
-            db.rollback()
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="Could not initialize conversation in database.",
-            ) from None
+        conv_uuid = str(uuid4())
+        title_snippet = request.message[:80].strip() or "New conversation"
+        is_new_conversation = True
 
-    existing_messages = list(conversation.messages)
     history_payload, prior_context = _extract_prior_context(existing_messages)
     recent_jobs = prior_context.get("recent_jobs", []) if prior_context else []
     retrieved_at = (
@@ -285,7 +280,7 @@ def send_chat_message(
     # strictly within the authenticated user's & institution's tenant scope.
     state = try_route_deterministically(
         message=request.message,
-        conversation_id=conversation.conversation_id,
+        conversation_id=conv_uuid,
         prior_context=prior_context,
         student_profile=effective_profile,
         registry=registry,
@@ -315,7 +310,7 @@ def send_chat_message(
         if state.status == AgentStatus.FAILED and injected_llm_client is not None:
             fallback_db_state = try_route_deterministically(
                 message=request.message,
-                conversation_id=conversation.conversation_id,
+                conversation_id=conv_uuid,
                 prior_context=prior_context,
                 student_profile=effective_profile,
                 registry=registry,
@@ -330,7 +325,8 @@ def send_chat_message(
                 fallback_db_state.observability.deterministic_fallback_used = True
                 state = fallback_db_state
 
-    # Persist any live job search results strictly under the authenticated user & institution
+    # Persist optional live job search history inside a nested savepoint so a
+    # history failure never rolls back the outer transaction or conversation.
     for obs in state.observations:
         if obs.tool_name == "search_live_jobs" and obs.success and isinstance(obs.data, dict):
             search_dur = next(
@@ -342,22 +338,28 @@ def send_chat_message(
                 None,
             )
             try:
-                _, annotated_jobs = persist_search_run(
-                    db,
-                    query=request.message,
-                    conversation_id=conversation.conversation_id,
-                    run_id=state.run_id,
-                    search_data=obs.data,
-                    duration_ms=search_dur,
-                    user_id=auth.user_id,
-                    institution_id=auth.institution_id,
-                )
+                with db.begin_nested():
+                    _, annotated_jobs = persist_search_run(
+                        db,
+                        query=request.message,
+                        conversation_id=conv_uuid,
+                        run_id=state.run_id,
+                        search_data=obs.data,
+                        duration_ms=search_dur,
+                        user_id=auth.user_id,
+                        institution_id=auth.institution_id,
+                    )
                 if annotated_jobs:
                     obs.data["jobs"] = annotated_jobs
             except SQLAlchemyError:
-                db.rollback()
+                logger.warning(
+                    "Optional search-history persistence failed for conversation_id=%s run_id=%s; continuing chat persistence.",
+                    conv_uuid,
+                    state.run_id,
+                    exc_info=True,
+                )
 
-    state.observability.conversation_id = conversation.conversation_id
+    state.observability.conversation_id = conv_uuid
     public_response = AgentRunResponse.from_state(state)
     artifacts = _extract_structured_artifacts(public_response)
 
@@ -389,23 +391,7 @@ def send_chat_message(
         ],
     }
 
-    # 4. Persist user message, assistant message, and sanitized AgentRun atomically
-    user_msg = ChatMessageRecord(
-        conversation_pk=conversation.id,
-        role="user",
-        content=request.message,
-        created_at=now,
-    )
-    assistant_msg = ChatMessageRecord(
-        conversation_pk=conversation.id,
-        role="assistant",
-        content=reply_text,
-        run_id=public_response.run_id,
-        structured_data=structured_snapshot,
-        created_at=now,
-    )
-    conversation.updated_at = now
-
+    # 4. Persist conversation (if new), user message, assistant message, and sanitized AgentRun atomically
     db_run = AgentRun(
         run_id=public_response.run_id,
         user_id=auth.user_id,
@@ -434,19 +420,57 @@ def send_chat_message(
     )
 
     try:
+        if is_new_conversation:
+            conversation = ConversationRecord(
+                user_id=auth.user_id,
+                institution_id=auth.institution_id,
+                conversation_id=conv_uuid,
+                title=title_snippet,
+                updated_at=now,
+            )
+            db.add(conversation)
+            db.flush()
+            conv_pk = conversation.id
+        else:
+            conv_pk = existing_conv_pk
+            db.query(ConversationRecord).filter(
+                ConversationRecord.id == conv_pk,
+                ConversationRecord.user_id == auth.user_id,
+                ConversationRecord.institution_id == auth.institution_id,
+            ).update({"updated_at": now}, synchronize_session=False)
+
+        user_msg = ChatMessageRecord(
+            conversation_pk=conv_pk,
+            role="user",
+            content=request.message,
+            created_at=now,
+        )
+        assistant_msg = ChatMessageRecord(
+            conversation_pk=conv_pk,
+            role="assistant",
+            content=reply_text,
+            run_id=public_response.run_id,
+            structured_data=structured_snapshot,
+            created_at=now,
+        )
         db.add(user_msg)
         db.add(assistant_msg)
         db.add(db_run)
         db.commit()
     except SQLAlchemyError:
         db.rollback()
+        logger.exception(
+            "Failed to persist chat turn for conversation_id=%s run_id=%s.",
+            conv_uuid,
+            public_response.run_id,
+        )
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Could not persist chat response to the database.",
         ) from None
 
     return ChatResponse(
-        conversation_id=conversation.conversation_id,
+        conversation_id=conv_uuid,
         run_id=public_response.run_id,
         status=public_response.status,
         reply=reply_text,
