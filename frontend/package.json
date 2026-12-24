@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "node --test tests/routeHelpers.test.mjs tests/agentApi.test.mjs"
+    "test": "node --test tests/routeHelpers.test.mjs tests/agentApi.test.mjs tests/noticeReviewHelpers.test.mjs"
   },
   "dependencies": {
     "lucide-react": "^1.89.0",

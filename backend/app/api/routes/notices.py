@@ -3,6 +3,7 @@
 import copy
 import logging
 import os
+import re
 import threading
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -889,7 +890,40 @@ def _sync_review_structured_data(
     else:
         resolved_company = notice.company_name
 
-    # 3. Role title bidirectional sync
+    # 3. Role title & role_titles bidirectional sync
+    opp_sec = updated_structured.setdefault("opportunity", {})
+    if not isinstance(opp_sec, dict):
+        opp_sec = {}
+        updated_structured["opportunity"] = opp_sec
+
+    def _clean_role_list(raw_val: Any) -> List[str]:
+        if not isinstance(raw_val, list):
+            return []
+        out: List[str] = []
+        seen = set()
+        for item in raw_val:
+            txt = str(item or "").strip(" .,;")
+            if txt and txt.lower() not in seen:
+                out.append(txt[:120])
+                seen.add(txt.lower())
+        return out
+
+    def _split_role_summary(text: str) -> List[str]:
+        if not text:
+            return []
+        parts = [p.strip(" .,;") for p in re.split(r"[,;\n•]+", text) if p.strip(" .,;")]
+        out: List[str] = []
+        seen = set()
+        for p in parts:
+            if p.lower() not in seen:
+                out.append(p[:120])
+                seen.add(p.lower())
+        return out
+
+    raw_sd_roles = opp_sec.get("role_titles")
+    sd_roles_val = raw_sd_roles.get("value") if isinstance(raw_sd_roles, dict) else raw_sd_roles
+    sd_roles_list = _clean_role_list(sd_roles_val)
+
     if "role_title" in fields_set:
         resolved_role = (
             (payload.role_title.strip()[:255] or None)
@@ -903,11 +937,160 @@ def _sync_review_structured_data(
             resolved_role,
             approve=payload.approve,
         )
+        if resolved_role is None:
+            synced_roles: List[str] = []
+        elif sd_roles_list and ", ".join(sd_roles_list)[:255].lower() == resolved_role.lower():
+            synced_roles = sd_roles_list
+        elif len(sd_roles_list) == 1 and sd_roles_list[0].lower() == resolved_role.lower():
+            synced_roles = sd_roles_list
+        else:
+            synced_roles = _split_role_summary(resolved_role)
+        prev_rt_meta = opp_sec.get("role_titles") if isinstance(opp_sec.get("role_titles"), dict) else {}
+        if synced_roles:
+            opp_sec["role_titles"] = {
+                "value": synced_roles,
+                "source_text": prev_rt_meta.get("source_text") or "Updated during manual review.",
+                "page": prev_rt_meta.get("page"),
+                "paragraph": prev_rt_meta.get("paragraph"),
+                "confidence": max(float(prev_rt_meta.get("confidence") or 0.0), 1.0 if payload.approve else 0.9),
+                "status": "Confirmed" if payload.approve else (
+                    prev_rt_meta.get("status")
+                    if prev_rt_meta.get("status") in ("Unverified", "Confirmed", "Ambiguous")
+                    else "Unverified"
+                ),
+            }
+        else:
+            opp_sec["role_titles"] = {
+                **prev_rt_meta,
+                "value": None,
+                "status": "Missing",
+                "confidence": 0.0,
+            }
     elif payload.structured_data is not None:
         sd_role = _get_structured_str(updated_structured, "opportunity", "role_title")
-        resolved_role = sd_role[:255] if sd_role else None
+        if sd_roles_list and not sd_role:
+            resolved_role = ", ".join(sd_roles_list)[:255]
+            _set_structured_field(
+                updated_structured,
+                "opportunity",
+                "role_title",
+                resolved_role,
+                approve=payload.approve,
+            )
+        elif sd_role:
+            resolved_role = sd_role[:255]
+            if not sd_roles_list or ", ".join(sd_roles_list)[:255].lower() != resolved_role.lower():
+                synced_roles = _split_role_summary(resolved_role)
+                prev_rt_meta = opp_sec.get("role_titles") if isinstance(opp_sec.get("role_titles"), dict) else {}
+                opp_sec["role_titles"] = {
+                    "value": synced_roles,
+                    "source_text": prev_rt_meta.get("source_text") or "Updated during manual review.",
+                    "page": prev_rt_meta.get("page"),
+                    "paragraph": prev_rt_meta.get("paragraph"),
+                    "confidence": max(float(prev_rt_meta.get("confidence") or 0.0), 1.0 if payload.approve else 0.9),
+                    "status": "Confirmed" if payload.approve else "Unverified",
+                }
+        else:
+            resolved_role = None
     else:
         resolved_role = notice.role_title
+
+    # 3b. Salary range <-> scalar CTC consistency
+    comp_sec = updated_structured.get("compensation")
+    if isinstance(comp_sec, dict):
+        def _num_val(field_key: str) -> Optional[float]:
+            meta = comp_sec.get(field_key)
+            raw = meta.get("value") if isinstance(meta, dict) else meta
+            if raw is None or str(raw).strip() == "":
+                return None
+            try:
+                return float(raw)
+            except (TypeError, ValueError):
+                return None
+
+        c_min = _num_val("annual_ctc_min_lpa")
+        c_max = _num_val("annual_ctc_max_lpa")
+        c_scalar = _num_val("annual_ctc_lpa")
+        for ctc_field_key, ctc_field_val in (
+            ("annual_ctc_lpa", c_scalar),
+            ("annual_ctc_min_lpa", c_min),
+            ("annual_ctc_max_lpa", c_max),
+        ):
+            if ctc_field_val is not None and ctc_field_val < 0:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=f"{ctc_field_key} must be a non-negative number.",
+                )
+        if (c_min is not None) != (c_max is not None):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Both annual_ctc_min_lpa and annual_ctc_max_lpa must be provided together for a salary range.",
+            )
+        if c_min is not None and c_max is not None and c_min > c_max:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="annual_ctc_min_lpa cannot be greater than annual_ctc_max_lpa.",
+            )
+        if c_min is not None and c_max is not None and c_scalar is not None and c_scalar != c_min:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="annual_ctc_lpa must match annual_ctc_min_lpa when a salary range is set, or clear annual_ctc_min_lpa and annual_ctc_max_lpa to save a single Annual CTC.",
+            )
+        if c_min is not None and c_max is not None and c_min < c_max:
+            # Keep annual_ctc_lpa aligned with guaranteed minimum floor
+            prev_ctc = comp_sec.get("annual_ctc_lpa") if isinstance(comp_sec.get("annual_ctc_lpa"), dict) else {}
+            comp_sec["annual_ctc_lpa"] = {
+                **prev_ctc,
+                "value": c_min,
+                "status": "Confirmed" if payload.approve else (
+                    prev_ctc.get("status") if prev_ctc.get("status") in ("Unverified", "Confirmed", "Ambiguous", "Conflicting") else "Unverified"
+                ),
+                "confidence": max(float(prev_ctc.get("confidence") or 0.0), 1.0 if payload.approve else 0.9),
+            }
+            c_scalar = c_min
+        elif c_min is not None and c_max is not None and c_min == c_max:
+            # Collapse equal min/max range to a single scalar Annual CTC
+            prev_ctc = comp_sec.get("annual_ctc_lpa") if isinstance(comp_sec.get("annual_ctc_lpa"), dict) else {}
+            comp_sec["annual_ctc_lpa"] = {
+                **prev_ctc,
+                "value": c_min,
+                "status": "Confirmed" if payload.approve else (
+                    prev_ctc.get("status") if prev_ctc.get("status") in ("Unverified", "Confirmed", "Ambiguous", "Conflicting") else "Unverified"
+                ),
+                "confidence": max(float(prev_ctc.get("confidence") or 0.0), 1.0 if payload.approve else 0.9),
+            }
+            for range_key in ("annual_ctc_min_lpa", "annual_ctc_max_lpa"):
+                prev_r = comp_sec.get(range_key) if isinstance(comp_sec.get(range_key), dict) else {}
+                comp_sec[range_key] = {
+                    **prev_r,
+                    "value": None,
+                    "status": "Missing",
+                    "confidence": 0.0,
+                }
+            c_min = None
+            c_max = None
+            c_scalar = c_min if c_min is not None else _num_val("annual_ctc_lpa")
+        if c_scalar is not None or (c_min is not None and c_max is not None):
+            parts: List[str] = []
+            st_val = _num_val("monthly_stipend_inr")
+            base_val = _num_val("base_salary_lpa")
+            if st_val is not None:
+                parts.append(f"₹{int(round(st_val)):,}/month (Internship Stipend)")
+            if c_min is not None and c_max is not None and c_min < c_max:
+                parts.append(f"₹{c_min:g}–{c_max:g} LPA (Annual CTC)")
+            elif c_scalar is not None:
+                parts.append(f"₹{c_scalar:g} LPA (Annual CTC)")
+            if base_val is not None:
+                parts.append(f"₹{base_val:g} LPA (Annual Base)")
+            if parts:
+                _set_structured_field(
+                    updated_structured,
+                    "compensation",
+                    "package_summary",
+                    " | ".join(parts),
+                    approve=payload.approve,
+                    fallback_source="Synchronized from compensation fields during review.",
+                )
 
     # 4. Deadline ISO bidirectional sync
     if "deadline_iso" in fields_set:
@@ -953,6 +1136,37 @@ def _sync_review_structured_data(
             rec_sec["deadline_iso"] = resolved_deadline
     else:
         resolved_deadline = notice.deadline_iso
+
+    # 4b. Selection rounds <-> round_count consistency
+    if payload.structured_data is not None:
+        rec_sec = updated_structured.get("recruitment")
+        if isinstance(rec_sec, dict) and "selection_rounds" in rec_sec:
+            rounds_meta = rec_sec.get("selection_rounds")
+            raw_rounds = rounds_meta.get("value") if isinstance(rounds_meta, dict) else rounds_meta
+            if isinstance(raw_rounds, list):
+                cleaned_rounds = [str(r).strip() for r in raw_rounds if str(r).strip()]
+            else:
+                cleaned_rounds = []
+            prev_rc = rec_sec.get("round_count") if isinstance(rec_sec.get("round_count"), dict) else {}
+            if cleaned_rounds:
+                rec_sec["round_count"] = {
+                    **prev_rc,
+                    "value": len(cleaned_rounds),
+                    "source_text": prev_rc.get("source_text") or "Synchronized from selection rounds during review.",
+                    "confidence": max(float(prev_rc.get("confidence") or 0.0), 1.0 if payload.approve else 0.9),
+                    "status": "Confirmed" if payload.approve else (
+                        prev_rc.get("status")
+                        if prev_rc.get("status") in ("Unverified", "Confirmed")
+                        else "Unverified"
+                    ),
+                }
+            else:
+                rec_sec["round_count"] = {
+                    **prev_rc,
+                    "value": None,
+                    "status": "Missing",
+                    "confidence": 0.0,
+                }
 
     # 5. Conflict reconciliation (consistent with Batch 2's manually Confirmed rules)
     updated_conflicts: List[Dict[str, Any]] = (

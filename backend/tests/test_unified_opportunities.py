@@ -637,3 +637,324 @@ def test_unified_personalized_opportunities_feed_e2e(isolated_test_db: Session) 
     assert "ApexGrid Systems" not in b1_companies
     assert "AeroCore Systems" not in b1_companies
     assert "Stripe India" not in b1_companies
+
+
+def test_salary_range_min_ctc_floor_filtering_and_multi_role_review_sync(
+    isolated_test_db: Session,
+) -> None:
+    """Verify:
+    1. A ₹5–8 LPA notice qualifies for min_ctc_lpa=5 and is EXCLUDED for min_ctc_lpa=6
+       (guaranteed minimum floor filtering).
+    2. Multiple job roles (role_titles & role_title), CTC range, and academic eligibility
+       percentages/education gap remain synchronized across edit -> save -> reopen.
+    """
+    inst = _seed_institution(isolated_test_db, "Range Test Campus", "INST-RANGE")
+    _, tok_officer = _seed_user(
+        isolated_test_db,
+        institution=inst,
+        email="officer@range.edu",
+        full_name="Officer Range",
+        role=InstitutionRole.PLACEMENT_OFFICER.value,
+    )
+    _, tok_student = _seed_user(
+        isolated_test_db,
+        institution=inst,
+        email="me@range.edu",
+        full_name="Student ME",
+        role=InstitutionRole.STUDENT.value,
+        branch="Mechanical Engineering",
+        degree="B.Tech",
+        grad_year=2027,
+        cgpa=7.5,
+        active_backlogs=0,
+        class_10_percentage=75.0,
+        class_12_percentage=72.0,
+        education_gap_years=1,
+    )
+
+    client = TestClient(app)
+
+    # Upload Reliance-style ₹5–8 LPA notice
+    r_rel = client.post(
+        "/api/notices/text",
+        headers=_auth(tok_officer),
+        json={
+            "title": "Reliance GET",
+            "text": (
+                "Training and Placement Cell\n"
+                "Company Name: Reliance Industries Limited (RIL)\n"
+                "Profile: Graduate Engineer Trainee (GET)\n"
+                "Package: 5 LPA to 8 LPA\n"
+                "Courses Eligible: B.Tech- Mechanical, Electrical & Civil 2027 Batch\n"
+                "Eligibility criteria: Minimum 60% across 10th, 12th, and Diploma (if applicable), "
+                "and in engineering with no Active Backlogs and not have a total of more than 3 years of education gap.\n"
+                "Joining Locations: Pan India\n"
+                "Registration Link: https://tinyurl.com/bddj63f9\n"
+            ),
+        },
+    )
+    assert r_rel.status_code == 200
+    rel_notice = r_rel.json()["notice"]
+    assert rel_notice["conflicts"] == []
+
+    # Officer approves & publishes
+    r_pub = client.put(
+        f"/api/notices/{rel_notice['notice_id']}/review",
+        headers=_auth(tok_officer),
+        json={"approve": True, "opportunity_type": "ON_CAMPUS"},
+    )
+    assert r_pub.status_code == 200
+
+    # Student filters by min_ctc_lpa=5 -> INCLUDED; min_ctc_lpa=6 -> EXCLUDED (floor check!)
+    r_min5 = client.get("/api/opportunities/unified?feed=all&min_ctc_lpa=5", headers=_auth(tok_student))
+    assert r_min5.status_code == 200
+    items_5 = r_min5.json()["items"]
+    assert len(items_5) == 1
+    assert items_5[0]["annual_ctc_min_lpa"] == 5.0
+    assert items_5[0]["annual_ctc_max_lpa"] == 8.0
+    assert "5–8 LPA" in items_5[0]["compensation_display"]
+
+    r_min6 = client.get("/api/opportunities/unified?feed=all&min_ctc_lpa=6", headers=_auth(tok_student))
+    assert r_min6.status_code == 200
+    assert r_min6.json()["items"] == []
+
+    # Upload Hyperpure-style multi-role notice & verify review/save/reopen synchronization
+    r_hp = client.post(
+        "/api/notices/text",
+        headers=_auth(tok_officer),
+        json={
+            "text": (
+                "PLACEMENT NOTICE\n"
+                "NAME OF ORGANIZATION\nM/S Hyperpure by Zomato.\n"
+                "NAME OF THE POST\nAssociate - Category\nGraduate Engineer Trainee\nExecutive - Quality\n"
+                "CTC\nRs. 5.00 LPA\n"
+                "JOB LOCATION\nPan India, Manesar, Gurugram\n"
+            ),
+        },
+    )
+    assert r_hp.status_code == 200
+    hp_id = r_hp.json()["notice"]["notice_id"]
+    hp_sd = r_hp.json()["notice"]["structured_data"]
+    assert hp_sd["opportunity"]["role_titles"]["value"] == [
+        "Associate - Category",
+        "Graduate Engineer Trainee",
+        "Executive - Quality",
+    ]
+
+    # Edit role_title via review API and reopen via GET
+    r_rev = client.put(
+        f"/api/notices/{hp_id}/review",
+        headers=_auth(tok_officer),
+        json={
+            "role_title": "Associate - Category, GET, Executive - Quality",
+            "structured_data": hp_sd,
+            "approve": False,
+        },
+    )
+    assert r_rev.status_code == 200
+    r_reopen = client.get(f"/api/notices/{hp_id}", headers=_auth(tok_officer))
+    assert r_reopen.status_code == 200
+    reopened = r_reopen.json()
+    assert reopened["role_title"] == "Associate - Category, GET, Executive - Quality"
+    assert reopened["structured_data"]["opportunity"]["role_titles"]["value"] == [
+        "Associate - Category",
+        "GET",
+        "Executive - Quality",
+    ]
+
+
+def test_review_ctc_validation_and_selection_round_count_sync(
+    isolated_test_db: Session,
+) -> None:
+    """Verify:
+    1. Incomplete CTC ranges (only min or only max) return HTTP 422.
+    2. Conflicting scalar annual_ctc_lpa alongside min/max range returns HTTP 422.
+    3. Valid range edit persists and filters by guaranteed minimum floor.
+    4. Equal min == max collapses cleanly to scalar CTC.
+    5. Switching back to scalar-only CTC clears min/max.
+    6. Editing or clearing selection_rounds keeps recruitment.round_count synchronized.
+    """
+    inst = _seed_institution(isolated_test_db, "Validation Campus", "INST-VAL")
+    _, tok_officer = _seed_user(
+        isolated_test_db,
+        institution=inst,
+        email="officer@val.edu",
+        full_name="Officer Val",
+        role=InstitutionRole.PLACEMENT_OFFICER.value,
+    )
+    _, tok_student = _seed_user(
+        isolated_test_db,
+        institution=inst,
+        email="stu@val.edu",
+        full_name="Student Val",
+        role=InstitutionRole.STUDENT.value,
+        branch="Mechanical Engineering",
+        degree="B.Tech",
+        grad_year=2027,
+        cgpa=7.5,
+        active_backlogs=0,
+        class_10_percentage=75.0,
+        class_12_percentage=72.0,
+        education_gap_years=1,
+    )
+
+    client = TestClient(app)
+    r_upload = client.post(
+        "/api/notices/text",
+        headers=_auth(tok_officer),
+        json={
+            "title": "Validation Drive",
+            "text": (
+                "Training and Placement Cell\n"
+                "Company Name: Reliance Validation Co\n"
+                "Profile: GET\n"
+                "Package: 5 LPA to 8 LPA\n"
+                "Courses Eligible: B.Tech Mechanical 2027 Batch\n"
+                "Interview Rounds:\n"
+                "1- Registration\n"
+                "2- Screening\n"
+                "3- Assessment\n"
+                "4- Additional Details\n"
+                "5- Interview\n"
+                "6- Offer Acceptance\n"
+            ),
+        },
+    )
+    assert r_upload.status_code == 200
+    notice = r_upload.json()["notice"]
+    nid = notice["notice_id"]
+    assert notice["structured_data"]["recruitment"]["round_count"]["value"] == 6
+
+    import copy
+
+    def _set_comp(base_sd, scalar, cmin, cmax):
+        sd = copy.deepcopy(base_sd)
+        for k, v in (
+            ("annual_ctc_lpa", scalar),
+            ("annual_ctc_min_lpa", cmin),
+            ("annual_ctc_max_lpa", cmax),
+        ):
+            sd["compensation"][k] = {
+                "value": v,
+                "status": "Missing" if v is None else "Unverified",
+                "confidence": 0.0 if v is None else 0.9,
+            }
+        return sd
+
+    # Negative scalar CTC -> 422
+    r_neg_scalar = client.put(
+        f"/api/notices/{nid}/review",
+        headers=_auth(tok_officer),
+        json={"structured_data": _set_comp(notice["structured_data"], -5.0, None, None)},
+    )
+    assert r_neg_scalar.status_code == 422
+    assert "annual_ctc_lpa" in r_neg_scalar.json()["detail"]
+    assert "non-negative" in r_neg_scalar.json()["detail"]
+
+    # Negative annual_ctc_min_lpa -> 422
+    r_neg_min = client.put(
+        f"/api/notices/{nid}/review",
+        headers=_auth(tok_officer),
+        json={"structured_data": _set_comp(notice["structured_data"], -5.0, -5.0, 8.0)},
+    )
+    assert r_neg_min.status_code == 422
+    assert "non-negative" in r_neg_min.json()["detail"]
+
+    # Negative annual_ctc_max_lpa (both negative and mixed) -> 422
+    r_neg_both = client.put(
+        f"/api/notices/{nid}/review",
+        headers=_auth(tok_officer),
+        json={"structured_data": _set_comp(notice["structured_data"], -8.0, -8.0, -5.0)},
+    )
+    assert r_neg_both.status_code == 422
+    assert "non-negative" in r_neg_both.json()["detail"]
+
+    r_neg_max = client.put(
+        f"/api/notices/{nid}/review",
+        headers=_auth(tok_officer),
+        json={"structured_data": _set_comp(notice["structured_data"], 5.0, 5.0, -2.0)},
+    )
+    assert r_neg_max.status_code == 422
+    assert "annual_ctc_max_lpa" in r_neg_max.json()["detail"]
+    assert "non-negative" in r_neg_max.json()["detail"]
+
+    # Incomplete range: only min -> 422
+    assert (
+        client.put(
+            f"/api/notices/{nid}/review",
+            headers=_auth(tok_officer),
+            json={"structured_data": _set_comp(notice["structured_data"], 5.0, 5.0, None)},
+        ).status_code
+        == 422
+    )
+    # Incomplete range: only max -> 422
+    assert (
+        client.put(
+            f"/api/notices/{nid}/review",
+            headers=_auth(tok_officer),
+            json={"structured_data": _set_comp(notice["structured_data"], None, None, 8.0)},
+        ).status_code
+        == 422
+    )
+    # Conflicting scalar vs min/max -> 422
+    assert (
+        client.put(
+            f"/api/notices/{nid}/review",
+            headers=_auth(tok_officer),
+            json={"structured_data": _set_comp(notice["structured_data"], 7.0, 5.0, 8.0)},
+        ).status_code
+        == 422
+    )
+
+    # Valid range edit (5.5–8.5) + rounds edit (6 -> 3) + approve
+    sd_range = _set_comp(notice["structured_data"], 5.5, 5.5, 8.5)
+    sd_range["recruitment"]["selection_rounds"] = {
+        "value": ["Registration", "Assessment", "Interview"],
+        "status": "Unverified",
+        "confidence": 0.9,
+    }
+    r_ok = client.put(
+        f"/api/notices/{nid}/review",
+        headers=_auth(tok_officer),
+        json={"structured_data": sd_range, "approve": True, "opportunity_type": "ON_CAMPUS"},
+    )
+    assert r_ok.status_code == 200
+    reopened = client.get(f"/api/notices/{nid}", headers=_auth(tok_officer)).json()
+    assert reopened["structured_data"]["compensation"]["annual_ctc_lpa"]["value"] == 5.5
+    assert reopened["structured_data"]["compensation"]["annual_ctc_min_lpa"]["value"] == 5.5
+    assert reopened["structured_data"]["compensation"]["annual_ctc_max_lpa"]["value"] == 8.5
+    assert reopened["structured_data"]["recruitment"]["round_count"]["value"] == 3
+
+    # Guaranteed floor filtering still matches 5.5 and excludes 6
+    assert len(client.get("/api/opportunities/unified?feed=all&min_ctc_lpa=5.5", headers=_auth(tok_student)).json()["items"]) == 1
+    assert client.get("/api/opportunities/unified?feed=all&min_ctc_lpa=6", headers=_auth(tok_student)).json()["items"] == []
+
+    # Equal min == max collapses cleanly to scalar
+    sd_eq = _set_comp(reopened["structured_data"], 6.0, 6.0, 6.0)
+    assert client.put(
+        f"/api/notices/{nid}/review",
+        headers=_auth(tok_officer),
+        json={"structured_data": sd_eq, "approve": False},
+    ).status_code == 200
+    reopened_eq = client.get(f"/api/notices/{nid}", headers=_auth(tok_officer)).json()
+    assert reopened_eq["structured_data"]["compensation"]["annual_ctc_lpa"]["value"] == 6.0
+    assert reopened_eq["structured_data"]["compensation"]["annual_ctc_min_lpa"]["value"] is None
+    assert reopened_eq["structured_data"]["compensation"]["annual_ctc_max_lpa"]["value"] is None
+
+    # Scalar-only edit + clearing selection_rounds resets round_count to None
+    sd_scalar = _set_comp(reopened_eq["structured_data"], 7.5, None, None)
+    sd_scalar["recruitment"]["selection_rounds"] = {
+        "value": None,
+        "status": "Missing",
+        "confidence": 0.0,
+    }
+    assert client.put(
+        f"/api/notices/{nid}/review",
+        headers=_auth(tok_officer),
+        json={"structured_data": sd_scalar, "approve": False},
+    ).status_code == 200
+    reopened_sc = client.get(f"/api/notices/{nid}", headers=_auth(tok_officer)).json()
+    assert reopened_sc["structured_data"]["compensation"]["annual_ctc_lpa"]["value"] == 7.5
+    assert reopened_sc["structured_data"]["compensation"]["annual_ctc_min_lpa"]["value"] is None
+    assert reopened_sc["structured_data"]["compensation"]["annual_ctc_max_lpa"]["value"] is None
+    assert reopened_sc["structured_data"]["recruitment"]["round_count"]["value"] is None
