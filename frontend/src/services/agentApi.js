@@ -1,5 +1,5 @@
 function resolveApiBaseUrl() {
-  const raw = (import.meta.env.VITE_API_BASE_URL || "").trim();
+  const raw = (import.meta.env?.VITE_API_BASE_URL || "").trim();
 
   // Explicit relative root ("/") -> same-origin requests (e.g. Vercel /api/* proxy rewrites)
   if (raw === "/") {
@@ -35,6 +35,11 @@ function resolveApiBaseUrl() {
 const API_BASE_URL = resolveApiBaseUrl();
 
 const DEFAULT_TIMEOUT_MS = 30000;
+const REFRESH_TIMEOUT_MS = 12000;
+
+export function isAbortError(err) {
+  return Boolean(err && (err.isCallerAbort || err.name === "AbortError"));
+}
 
 // Short-lived JWT access token is stored strictly in memory (never in localStorage).
 let _accessToken = null;
@@ -78,27 +83,36 @@ function getEffectiveCsrfToken() {
   return _csrfToken || readCookie("pp_csrf_token");
 }
 
-async function performSilentRefresh() {
+async function performSilentRefresh({ timeoutMs = REFRESH_TIMEOUT_MS } = {}) {
   if (_refreshInFlight) return _refreshInFlight;
   const csrf = getEffectiveCsrfToken();
   const headers = csrf ? { "X-CSRF-Token": csrf } : {};
 
   _refreshInFlight = (async () => {
-    const resp = await fetch(`${API_BASE_URL}/api/auth/refresh`, {
-      method: "POST",
-      credentials: "include",
-      headers,
-    });
-    const data = await resp.json().catch(() => ({}));
-    if (!resp.ok || !data.access_token) {
-      clearAuthSession();
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const resp = await fetch(`${API_BASE_URL}/api/auth/refresh`, {
+        method: "POST",
+        credentials: "include",
+        headers,
+        signal: controller.signal,
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data.access_token) {
+        clearAuthSession();
+        return null;
+      }
+      setAuthSession({
+        accessToken: data.access_token,
+        csrfToken: data.csrf_token || readCookie("pp_csrf_token"),
+      });
+      return data;
+    } catch {
       return null;
+    } finally {
+      clearTimeout(timeoutId);
     }
-    setAuthSession({
-      accessToken: data.access_token,
-      csrfToken: data.csrf_token || readCookie("pp_csrf_token"),
-    });
-    return data;
   })().finally(() => {
     _refreshInFlight = null;
   });
@@ -214,6 +228,16 @@ async function apiRequest(path, options = {}) {
       abortErr.isCallerAbort = true;
       throw abortErr;
     }
+    if (
+      err instanceof TypeError ||
+      /failed to fetch|networkerror|load failed/i.test(String(err?.message || ""))
+    ) {
+      const networkErr = new Error(
+        "Unable to reach the server. Please check your connection and try again."
+      );
+      networkErr.isNetworkError = true;
+      throw networkErr;
+    }
     throw err;
   } finally {
     clearTimeout(timeoutId);
@@ -250,15 +274,17 @@ export function runAgentGoal(payload) {
   });
 }
 
-export function fetchAgentRuns(limit = 50) {
+export function fetchAgentRuns(limit = 50, { signal } = {}) {
   return apiRequest(`/api/agent/runs?limit=${encodeURIComponent(limit)}`, {
     method: "GET",
+    signal,
   });
 }
 
-export function fetchAgentRunDetail(runId) {
+export function fetchAgentRunDetail(runId, { signal } = {}) {
   return apiRequest(`/api/agent/runs/${encodeURIComponent(runId)}`, {
     method: "GET",
+    signal,
   });
 }
 
@@ -270,15 +296,17 @@ export function sendChatMessage(payload) {
   });
 }
 
-export function listConversations(limit = 25) {
+export function listConversations(limit = 25, { signal } = {}) {
   return apiRequest(`/api/chat?limit=${encodeURIComponent(limit)}`, {
     method: "GET",
+    signal,
   });
 }
 
-export function fetchConversation(conversationId) {
+export function fetchConversation(conversationId, { signal } = {}) {
   return apiRequest(`/api/chat/${encodeURIComponent(conversationId)}`, {
     method: "GET",
+    signal,
   });
 }
 
@@ -288,8 +316,8 @@ export function deleteConversation(conversationId) {
   });
 }
 
-export function fetchStudentProfile() {
-  return apiRequest("/api/profile", { method: "GET" });
+export function fetchStudentProfile({ signal } = {}) {
+  return apiRequest("/api/profile", { method: "GET", signal });
 }
 
 export function saveStudentProfile(profile) {
@@ -310,27 +338,31 @@ function toQueryString(params = {}) {
   return str ? `?${str}` : "";
 }
 
-export function fetchJobSearchHistory(params = {}) {
+export function fetchJobSearchHistory(params = {}, { signal } = {}) {
   return apiRequest(`/api/jobs/history${toQueryString(params)}`, {
     method: "GET",
+    signal,
   });
 }
 
-export function fetchDiscoveredOpportunities(params = {}) {
+export function fetchDiscoveredOpportunities(params = {}, { signal } = {}) {
   return apiRequest(`/api/jobs/discovered${toQueryString(params)}`, {
     method: "GET",
+    signal,
   });
 }
 
-export function fetchUnifiedOpportunities(params = {}) {
+export function fetchUnifiedOpportunities(params = {}, { signal } = {}) {
   return apiRequest(`/api/opportunities/unified${toQueryString(params)}`, {
     method: "GET",
+    signal,
   });
 }
 
-export function fetchSavedOpportunities(params = {}) {
+export function fetchSavedOpportunities(params = {}, { signal } = {}) {
   return apiRequest(`/api/saved-opportunities${toQueryString(params)}`, {
     method: "GET",
+    signal,
   });
 }
 
@@ -368,13 +400,14 @@ export function uploadNoticeText(payload) {
   });
 }
 
-export function listNotices(params = {}) {
-  return apiRequest(`/api/notices${toQueryString(params)}`, { method: "GET" });
+export function listNotices(params = {}, { signal } = {}) {
+  return apiRequest(`/api/notices${toQueryString(params)}`, { method: "GET", signal });
 }
 
-export function fetchNoticeDetail(noticeId) {
+export function fetchNoticeDetail(noticeId, { signal } = {}) {
   return apiRequest(`/api/notices/${encodeURIComponent(noticeId)}`, {
     method: "GET",
+    signal,
   });
 }
 
@@ -399,8 +432,8 @@ export function generateNoticeActionPlan(noticeId) {
   );
 }
 
-export function fetchActionTasks(params = {}) {
-  return apiRequest(`/api/tasks${toQueryString(params)}`, { method: "GET" });
+export function fetchActionTasks(params = {}, { signal } = {}) {
+  return apiRequest(`/api/tasks${toQueryString(params)}`, { method: "GET", signal });
 }
 
 export function createActionTask(payload) {
@@ -423,9 +456,10 @@ export function deleteActionTask(taskId) {
   });
 }
 
-export function fetchApplicationsWithTimeline(params = {}) {
+export function fetchApplicationsWithTimeline(params = {}, { signal } = {}) {
   return apiRequest(`/api/applications${toQueryString(params)}`, {
     method: "GET",
+    signal,
   });
 }
 
@@ -450,10 +484,11 @@ export function appendApplicationEvent(applicationId, payload) {
 // Authentication, Institutions, Student Dashboard & Officer Portal APIs
 // ---------------------------------------------------------------------------
 
-export function fetchInstitutions() {
+export function fetchInstitutions({ signal } = {}) {
   return apiRequest("/api/institutions", {
     method: "GET",
     skipAuthRefresh: true,
+    signal,
   });
 }
 
@@ -523,8 +558,8 @@ export async function loginUser(payload) {
   return data;
 }
 
-export async function refreshAuthSession() {
-  return performSilentRefresh();
+export async function refreshAuthSession(options = {}) {
+  return performSilentRefresh(options);
 }
 
 export async function logoutUser() {
@@ -539,8 +574,8 @@ export async function logoutUser() {
   }
 }
 
-export function fetchCurrentUser() {
-  return apiRequest("/api/auth/me", { method: "GET" });
+export function fetchCurrentUser({ signal } = {}) {
+  return apiRequest("/api/auth/me", { method: "GET", signal });
 }
 
 export function changePassword(payload) {
@@ -595,8 +630,8 @@ export async function deactivateAccount(password) {
   return res;
 }
 
-export function fetchStudentDashboard() {
-  return apiRequest("/api/students/dashboard", { method: "GET" });
+export function fetchStudentDashboard({ signal } = {}) {
+  return apiRequest("/api/students/dashboard", { method: "GET", signal });
 }
 
 export function updateStudentProfile(payload) {
@@ -606,26 +641,28 @@ export function updateStudentProfile(payload) {
   });
 }
 
-export function fetchOfficerDashboard() {
-  return apiRequest("/api/officer/dashboard", { method: "GET" });
+export function fetchOfficerDashboard({ signal } = {}) {
+  return apiRequest("/api/officer/dashboard", { method: "GET", signal });
 }
 
-export function fetchOfficerStudents(params = {}) {
+export function fetchOfficerStudents(params = {}, { signal } = {}) {
   return apiRequest(`/api/officer/students${toQueryString(params)}`, {
     method: "GET",
+    signal,
   });
 }
 
-export function fetchOfficerStudentDetail(studentUserId) {
+export function fetchOfficerStudentDetail(studentUserId, { signal } = {}) {
   return apiRequest(
     `/api/officer/students/${encodeURIComponent(studentUserId)}`,
-    { method: "GET" }
+    { method: "GET", signal }
   );
 }
 
-export function fetchOfficerNotices(params = {}) {
+export function fetchOfficerNotices(params = {}, { signal } = {}) {
   return apiRequest(`/api/officer/notices${toQueryString(params)}`, {
     method: "GET",
+    signal,
   });
 }
 
@@ -636,9 +673,10 @@ export function archiveOfficerNotice(noticeId) {
   );
 }
 
-export function fetchOfficerApplications(params = {}) {
+export function fetchOfficerApplications(params = {}, { signal } = {}) {
   return apiRequest(`/api/officer/applications${toQueryString(params)}`, {
     method: "GET",
+    signal,
   });
 }
 
@@ -649,8 +687,8 @@ export function createOfficerInvitation(payload) {
   });
 }
 
-export function fetchOfficerInvitations() {
-  return apiRequest("/api/officer/invitations", { method: "GET" });
+export function fetchOfficerInvitations({ signal } = {}) {
+  return apiRequest("/api/officer/invitations", { method: "GET", signal });
 }
 
 export function revokeOfficerInvitation(invitationId) {
@@ -660,8 +698,8 @@ export function revokeOfficerInvitation(invitationId) {
   );
 }
 
-export function fetchAnnouncements() {
-  return apiRequest("/api/announcements", { method: "GET" });
+export function fetchAnnouncements({ signal } = {}) {
+  return apiRequest("/api/announcements", { method: "GET", signal });
 }
 
 export function createAnnouncement(payload) {

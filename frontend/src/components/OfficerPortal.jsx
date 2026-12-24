@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   BarChart3,
@@ -24,7 +24,6 @@ import {
   X,
 } from "lucide-react";
 import BrandLogo from "./BrandLogo.jsx";
-import NoticeIntelligenceHub from "./NoticeIntelligenceHub.jsx";
 import {
   archiveOfficerNotice,
   changePassword,
@@ -37,8 +36,24 @@ import {
   fetchOfficerNotices,
   fetchOfficerStudentDetail,
   fetchOfficerStudents,
+  isAbortError,
   revokeOfficerInvitation,
 } from "../services/agentApi.js";
+
+const NoticeIntelligenceHub = lazy(() => import("./NoticeIntelligenceHub.jsx"));
+
+function SectionLoader({ label = "Loading section..." }) {
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      className="flex items-center justify-center gap-3 rounded-2xl border border-slate-800 bg-[#0b1222] py-16 text-xs text-slate-300"
+    >
+      <div className="h-4 w-4 animate-spin rounded-full border-2 border-indigo-400 border-t-transparent" />
+      <span>{label}</span>
+    </div>
+  );
+}
 
 const OFFICER_NAV = [
   { id: "dashboard", path: "/officer/dashboard", label: "Overview", icon: LayoutDashboard },
@@ -105,20 +120,28 @@ export default function OfficerPortal({
   });
   const [selectedStudent, setSelectedStudent] = useState(null);
   const [studentsLoading, setStudentsLoading] = useState(false);
+  const [studentsError, setStudentsError] = useState("");
+  const [loadingStudentId, setLoadingStudentId] = useState(null);
 
   // Opportunities / notices overview
   const [officerNotices, setOfficerNotices] = useState([]);
   const [noticeStatusFilter, setNoticeStatusFilter] = useState("");
   const [noticesLoading, setNoticesLoading] = useState(false);
+  const [noticesError, setNoticesError] = useState("");
+  const [archivingNoticeId, setArchivingNoticeId] = useState(null);
 
   // Institution applications & interviews
   const [appsData, setAppsData] = useState({ items: [], total: 0 });
   const [appsLoading, setAppsLoading] = useState(false);
+  const [appsError, setAppsError] = useState("");
   const [appFilterCompany, setAppFilterCompany] = useState("");
   const [appFilterStatus, setAppFilterStatus] = useState("");
 
   // Announcements
   const [announcements, setAnnouncements] = useState([]);
+  const [annLoading, setAnnLoading] = useState(false);
+  const [annError, setAnnError] = useState("");
+  const [annPublishing, setAnnPublishing] = useState(false);
   const [annTitle, setAnnTitle] = useState("");
   const [annBody, setAnnBody] = useState("");
   const [annPriority, setAnnPriority] = useState("normal");
@@ -126,15 +149,26 @@ export default function OfficerPortal({
   // Officer invitations (one-time token shown strictly on creation)
   const [invitations, setInvitations] = useState([]);
   const [invitationsLoading, setInvitationsLoading] = useState(false);
+  const [invitationsError, setInvitationsError] = useState("");
   const [inviteEmail, setInviteEmail] = useState("");
   const [inviteExpiresDays, setInviteExpiresDays] = useState("7");
   const [latestInvite, setLatestInvite] = useState(null);
   const [inviteCopied, setInviteCopied] = useState(false);
   const [inviteBusy, setInviteBusy] = useState(false);
+  const [revokingInviteId, setRevokingInviteId] = useState(null);
 
   // Officer profile password change
   const [curPass, setCurPass] = useState("");
   const [newPass, setNewPass] = useState("");
+  const [passwordSaving, setPasswordSaving] = useState(false);
+
+  const dashAbortRef = useRef(null);
+  const studentsAbortRef = useRef(null);
+  const studentDetailAbortRef = useRef(null);
+  const noticesAbortRef = useRef(null);
+  const appsAbortRef = useRef(null);
+  const annAbortRef = useRef(null);
+  const invitationsAbortRef = useRef(null);
 
   const showToast = useCallback((message, type = "success") => {
     setToast({ message, type });
@@ -146,27 +180,61 @@ export default function OfficerPortal({
     return () => clearTimeout(t);
   }, [toast]);
 
+  // Close mobile sidebar with Escape key
+  useEffect(() => {
+    if (!sidebarOpen) return undefined;
+    const onKeyDown = (e) => {
+      if (e.key === "Escape") setSidebarOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [sidebarOpen]);
+
+  useEffect(
+    () => () => {
+      dashAbortRef.current?.abort();
+      studentsAbortRef.current?.abort();
+      studentDetailAbortRef.current?.abort();
+      noticesAbortRef.current?.abort();
+      appsAbortRef.current?.abort();
+      annAbortRef.current?.abort();
+      invitationsAbortRef.current?.abort();
+    },
+    []
+  );
+
   const navClick = (path) => {
     setSidebarOpen(false);
     if (onNavigate) onNavigate(path);
   };
 
   const loadDashboard = useCallback(async () => {
+    dashAbortRef.current?.abort();
+    const controller = new AbortController();
+    dashAbortRef.current = controller;
     setDashLoading(true);
     setDashError("");
     try {
-      const res = await fetchOfficerDashboard();
+      const res = await fetchOfficerDashboard({ signal: controller.signal });
+      if (dashAbortRef.current !== controller) return;
       setDashboard(res);
     } catch (err) {
+      if (isAbortError(err) || dashAbortRef.current !== controller) return;
       setDashError(err.message || "Failed to load officer dashboard.");
     } finally {
-      setDashLoading(false);
+      if (dashAbortRef.current === controller) {
+        setDashLoading(false);
+      }
     }
   }, []);
 
   const loadStudents = useCallback(
     async (pageNum = 1) => {
+      studentsAbortRef.current?.abort();
+      const controller = new AbortController();
+      studentsAbortRef.current = controller;
       setStudentsLoading(true);
+      setStudentsError("");
       try {
         const params = { page: pageNum, page_size: 20 };
         if (studentFilters.search.trim()) params.search = studentFilters.search.trim();
@@ -174,71 +242,117 @@ export default function OfficerPortal({
         if (studentFilters.graduation_year) params.graduation_year = Number(studentFilters.graduation_year);
         if (studentFilters.min_cgpa !== "") params.min_cgpa = Number(studentFilters.min_cgpa);
         if (studentFilters.max_backlogs !== "") params.max_backlogs = Number(studentFilters.max_backlogs);
-        const res = await fetchOfficerStudents(params);
+        const res = await fetchOfficerStudents(params, { signal: controller.signal });
+        if (studentsAbortRef.current !== controller) return;
         setStudents(res.items || []);
         setStudentsTotal(res.total || 0);
         setStudentPage(res.page || 1);
-      } catch {
+      } catch (err) {
+        if (isAbortError(err) || studentsAbortRef.current !== controller) return;
         setStudents([]);
+        setStudentsError(err.message || "Could not load institution students.");
       } finally {
-        setStudentsLoading(false);
+        if (studentsAbortRef.current === controller) {
+          setStudentsLoading(false);
+        }
       }
     },
     [studentFilters]
   );
 
   const loadOfficerNotices = useCallback(async () => {
+    noticesAbortRef.current?.abort();
+    const controller = new AbortController();
+    noticesAbortRef.current = controller;
     setNoticesLoading(true);
+    setNoticesError("");
     try {
       const res = await fetchOfficerNotices(
-        noticeStatusFilter ? { status: noticeStatusFilter } : {}
+        noticeStatusFilter ? { status: noticeStatusFilter } : {},
+        { signal: controller.signal }
       );
+      if (noticesAbortRef.current !== controller) return;
       setOfficerNotices(res.items || []);
-    } catch {
+    } catch (err) {
+      if (isAbortError(err) || noticesAbortRef.current !== controller) return;
       setOfficerNotices([]);
+      setNoticesError(err.message || "Could not load institution notices.");
     } finally {
-      setNoticesLoading(false);
+      if (noticesAbortRef.current === controller) {
+        setNoticesLoading(false);
+      }
     }
   }, [noticeStatusFilter]);
 
   const loadApplications = useCallback(async () => {
+    appsAbortRef.current?.abort();
+    const controller = new AbortController();
+    appsAbortRef.current = controller;
     setAppsLoading(true);
+    setAppsError("");
     try {
       const params = {};
       if (appFilterCompany.trim()) params.company = appFilterCompany.trim();
       if (appFilterStatus) params.status = appFilterStatus;
-      const res = await fetchOfficerApplications(params);
+      const res = await fetchOfficerApplications(params, { signal: controller.signal });
+      if (appsAbortRef.current !== controller) return;
       setAppsData(res || { items: [], total: 0 });
-    } catch {
+    } catch (err) {
+      if (isAbortError(err) || appsAbortRef.current !== controller) return;
       setAppsData({ items: [], total: 0 });
+      setAppsError(err.message || "Could not load institution applications.");
     } finally {
-      setAppsLoading(false);
+      if (appsAbortRef.current === controller) {
+        setAppsLoading(false);
+      }
     }
   }, [appFilterCompany, appFilterStatus]);
 
   const loadAnnouncements = useCallback(async () => {
+    annAbortRef.current?.abort();
+    const controller = new AbortController();
+    annAbortRef.current = controller;
+    setAnnLoading(true);
+    setAnnError("");
     try {
-      const res = await fetchAnnouncements();
+      const res = await fetchAnnouncements({ signal: controller.signal });
+      if (annAbortRef.current !== controller) return;
       setAnnouncements(res.items || []);
-    } catch {
+    } catch (err) {
+      if (isAbortError(err) || annAbortRef.current !== controller) return;
       setAnnouncements([]);
+      setAnnError(err.message || "Could not load announcements.");
+    } finally {
+      if (annAbortRef.current === controller) {
+        setAnnLoading(false);
+      }
     }
   }, []);
 
   const loadInvitations = useCallback(async () => {
+    invitationsAbortRef.current?.abort();
+    const controller = new AbortController();
+    invitationsAbortRef.current = controller;
     setInvitationsLoading(true);
+    setInvitationsError("");
     try {
-      const res = await fetchOfficerInvitations();
+      const res = await fetchOfficerInvitations({ signal: controller.signal });
+      if (invitationsAbortRef.current !== controller) return;
       setInvitations(res.items || []);
-    } catch {
+    } catch (err) {
+      if (isAbortError(err) || invitationsAbortRef.current !== controller) return;
       setInvitations([]);
+      setInvitationsError(err.message || "Could not load officer invitations.");
     } finally {
-      setInvitationsLoading(false);
+      if (invitationsAbortRef.current === controller) {
+        setInvitationsLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
-    if (section === "dashboard" || section === "analytics") loadDashboard();
+    if (section === "dashboard") loadDashboard();
+    if (section === "analytics" && !dashboard) loadDashboard();
     if (section === "opportunities") loadOfficerNotices();
     if (section === "students") loadStudents(1);
     if (section === "applications" || section === "interviews") loadApplications();
@@ -250,6 +364,7 @@ export default function OfficerPortal({
     }
   }, [
     section,
+    dashboard,
     loadDashboard,
     loadOfficerNotices,
     loadStudents,
@@ -264,15 +379,29 @@ export default function OfficerPortal({
   );
 
   async function handleSelectStudent(userId) {
+    studentDetailAbortRef.current?.abort();
+    const controller = new AbortController();
+    studentDetailAbortRef.current = controller;
+    setLoadingStudentId(userId);
     try {
-      const detail = await fetchOfficerStudentDetail(userId);
+      const detail = await fetchOfficerStudentDetail(userId, {
+        signal: controller.signal,
+      });
+      if (studentDetailAbortRef.current !== controller) return;
       setSelectedStudent(detail);
     } catch (err) {
+      if (isAbortError(err) || studentDetailAbortRef.current !== controller) return;
       showToast(err.message || "Could not load student detail.", "error");
+    } finally {
+      if (studentDetailAbortRef.current === controller) {
+        setLoadingStudentId(null);
+      }
     }
   }
 
   async function handleArchiveNotice(noticeId) {
+    if (archivingNoticeId === noticeId) return;
+    setArchivingNoticeId(noticeId);
     try {
       await archiveOfficerNotice(noticeId);
       showToast("Notice archived.");
@@ -280,11 +409,15 @@ export default function OfficerPortal({
       await loadDashboard();
     } catch (err) {
       showToast(err.message || "Could not archive notice.", "error");
+    } finally {
+      setArchivingNoticeId(null);
     }
   }
 
   async function handlePublishAnnouncement(e) {
     e.preventDefault();
+    if (annPublishing) return;
+    setAnnPublishing(true);
     try {
       await createAnnouncement({
         title: annTitle.trim(),
@@ -297,11 +430,14 @@ export default function OfficerPortal({
       await loadAnnouncements();
     } catch (err) {
       showToast(err.message || "Could not publish announcement.", "error");
+    } finally {
+      setAnnPublishing(false);
     }
   }
 
   async function handleCreateInvite(e) {
     e.preventDefault();
+    if (inviteBusy) return;
     setLatestInvite(null);
     setInviteCopied(false);
     setInviteBusy(true);
@@ -340,6 +476,8 @@ export default function OfficerPortal({
   }
 
   async function handleRevokeInvite(inv) {
+    if (revokingInviteId === inv.invitation_id) return;
+    setRevokingInviteId(inv.invitation_id);
     try {
       await revokeOfficerInvitation(inv.invitation_id);
       if (latestInvite?.invitation_id === inv.invitation_id) setLatestInvite(null);
@@ -347,11 +485,19 @@ export default function OfficerPortal({
       await loadInvitations();
     } catch (err) {
       showToast(err.message || "Could not revoke invitation.", "error");
+    } finally {
+      setRevokingInviteId(null);
     }
   }
 
   async function handleChangePassword(e) {
     e.preventDefault();
+    if (passwordSaving) return;
+    if (newPass.length < 8) {
+      showToast("New password must be at least 8 characters long.", "error");
+      return;
+    }
+    setPasswordSaving(true);
     try {
       await changePassword({ current_password: curPass, new_password: newPass });
       setCurPass("");
@@ -359,6 +505,8 @@ export default function OfficerPortal({
       showToast("Password updated securely.");
     } catch (err) {
       showToast(err.message || "Password change failed.", "error");
+    } finally {
+      setPasswordSaving(false);
     }
   }
 
@@ -409,6 +557,7 @@ export default function OfficerPortal({
               <button
                 key={item.id}
                 type="button"
+                aria-current={active ? "page" : undefined}
                 onClick={() => navClick(item.path)}
                 className={`flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left text-xs font-semibold transition ${
                   active
@@ -451,6 +600,7 @@ export default function OfficerPortal({
               type="button"
               onClick={() => setSidebarOpen(true)}
               aria-label="Open menu"
+              aria-expanded={sidebarOpen}
               className="rounded-xl border border-slate-200 p-2 text-slate-600 hover:bg-slate-100 lg:hidden dark:border-slate-800 dark:text-slate-300"
             >
               <Menu className="h-4 w-4" />
@@ -499,7 +649,8 @@ export default function OfficerPortal({
         {toast && (
           <div className="fixed right-5 bottom-5 z-50 max-w-sm">
             <div
-              role="status"
+              role={toast.type === "error" ? "alert" : "status"}
+              aria-live="polite"
               className={`flex items-center gap-2.5 rounded-xl border px-4 py-3 text-xs font-semibold shadow-lg ${
                 toast.type === "error"
                   ? "border-red-200 bg-red-50 text-red-800 dark:border-red-500/40 dark:bg-red-950 dark:text-red-200"
@@ -530,11 +681,33 @@ export default function OfficerPortal({
                   ))}
                 </div>
               ) : dashError ? (
-                <div className="rounded-2xl border border-red-200 bg-red-50 p-5 text-sm text-red-700 dark:border-red-500/30 dark:bg-red-500/10 dark:text-red-200">
-                  {dashError}
+                <div
+                  role="alert"
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-red-200 bg-red-50 p-5 text-sm text-red-700 dark:border-red-500/30 dark:bg-red-500/10 dark:text-red-200"
+                >
+                  <span>{dashError}</span>
+                  <button
+                    type="button"
+                    onClick={loadDashboard}
+                    className="rounded-xl border border-red-300 bg-white px-3.5 py-1.5 text-xs font-bold text-red-700 hover:bg-red-50 dark:border-red-500/40 dark:bg-red-500/15 dark:text-red-200"
+                  >
+                    Retry
+                  </button>
                 </div>
               ) : (
                 <>
+                  <div className="flex justify-end">
+                    <button
+                      type="button"
+                      aria-label="Refresh officer overview"
+                      disabled={dashLoading}
+                      onClick={loadDashboard}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300"
+                    >
+                      <RefreshCw className={`h-3.5 w-3.5 ${dashLoading ? "animate-spin" : ""}`} />
+                      Refresh
+                    </button>
+                  </div>
                   <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
                     {[
                       {
@@ -698,6 +871,22 @@ export default function OfficerPortal({
                   </div>
                 </div>
 
+                {noticesError && (
+                  <div
+                    role="alert"
+                    className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-700 dark:border-red-500/30 dark:bg-red-500/10 dark:text-red-200"
+                  >
+                    <span>{noticesError}</span>
+                    <button
+                      type="button"
+                      onClick={loadOfficerNotices}
+                      className="rounded-lg border border-red-300 bg-white px-3 py-1 font-bold text-red-700 hover:bg-red-50 dark:border-red-500/40 dark:bg-red-500/15 dark:text-red-200"
+                    >
+                      Retry
+                    </button>
+                  </div>
+                )}
+
                 <div className="mt-4 overflow-x-auto">
                   <table className="w-full text-left text-xs">
                     <thead className="border-b border-slate-200 text-slate-500 dark:border-slate-800">
@@ -754,10 +943,11 @@ export default function OfficerPortal({
                               {n.status !== "archived" ? (
                                 <button
                                   type="button"
+                                  disabled={archivingNoticeId === n.notice_id}
                                   onClick={() => handleArchiveNotice(n.notice_id)}
-                                  className="rounded-lg border border-red-200 bg-red-50 px-2.5 py-1 text-[11px] font-bold text-red-700 hover:bg-red-100 dark:border-red-500/30 dark:bg-red-500/10 dark:text-red-300"
+                                  className="rounded-lg border border-red-200 bg-red-50 px-2.5 py-1 text-[11px] font-bold text-red-700 hover:bg-red-100 disabled:opacity-50 dark:border-red-500/30 dark:bg-red-500/10 dark:text-red-300"
                                 >
-                                  Archive
+                                  {archivingNoticeId === n.notice_id ? "Archiving..." : "Archive"}
                                 </button>
                               ) : (
                                 <span className="text-[11px] text-slate-400">Archived</span>
@@ -776,7 +966,9 @@ export default function OfficerPortal({
           {/* 3. PLACEMENT NOTICES (Reuses NoticeIntelligenceHub.jsx) */}
           {section === "notices" && (
             <div className="pp-embedded-surface rounded-2xl border border-slate-200 bg-[#0b1222] p-4 shadow-sm sm:p-6 dark:border-slate-800">
-              <NoticeIntelligenceHub isOfficer={true} />
+              <Suspense fallback={<SectionLoader label="Loading Notice Intelligence Hub..." />}>
+                <NoticeIntelligenceHub isOfficer={true} />
+              </Suspense>
             </div>
           )}
 
@@ -794,6 +986,7 @@ export default function OfficerPortal({
                 <div className="mt-4 grid gap-2.5 sm:grid-cols-5">
                   <input
                     type="text"
+                    aria-label="Search students by name, ID, or email"
                     value={studentFilters.search}
                     onChange={(e) => setStudentFilters({ ...studentFilters, search: e.target.value })}
                     placeholder="Search name / ID / email"
@@ -801,6 +994,7 @@ export default function OfficerPortal({
                   />
                   <input
                     type="text"
+                    aria-label="Filter students by branch"
                     value={studentFilters.branch}
                     onChange={(e) => setStudentFilters({ ...studentFilters, branch: e.target.value })}
                     placeholder="Branch (EE, CSE, ME)"
@@ -808,6 +1002,7 @@ export default function OfficerPortal({
                   />
                   <input
                     type="number"
+                    aria-label="Filter students by graduation batch"
                     value={studentFilters.graduation_year}
                     onChange={(e) =>
                       setStudentFilters({ ...studentFilters, graduation_year: e.target.value })
@@ -818,6 +1013,7 @@ export default function OfficerPortal({
                   <input
                     type="number"
                     step="0.1"
+                    aria-label="Filter students by minimum CGPA"
                     value={studentFilters.min_cgpa}
                     onChange={(e) =>
                       setStudentFilters({ ...studentFilters, min_cgpa: e.target.value })
@@ -827,12 +1023,29 @@ export default function OfficerPortal({
                   />
                   <button
                     type="button"
+                    disabled={studentsLoading}
                     onClick={() => loadStudents(1)}
-                    className="rounded-xl bg-indigo-600 px-3 py-2 text-xs font-bold text-white hover:bg-indigo-700"
+                    className="rounded-xl bg-indigo-600 px-3 py-2 text-xs font-bold text-white hover:bg-indigo-700 disabled:opacity-50"
                   >
-                    Apply Filters
+                    {studentsLoading ? "Filtering..." : "Apply Filters"}
                   </button>
                 </div>
+
+                {studentsError && (
+                  <div
+                    role="alert"
+                    className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-700 dark:border-red-500/30 dark:bg-red-500/10 dark:text-red-200"
+                  >
+                    <span>{studentsError}</span>
+                    <button
+                      type="button"
+                      onClick={() => loadStudents(studentPage)}
+                      className="rounded-lg border border-red-300 bg-white px-3 py-1 font-bold text-red-700 hover:bg-red-50 dark:border-red-500/40 dark:bg-red-500/15 dark:text-red-200"
+                    >
+                      Retry
+                    </button>
+                  </div>
+                )}
 
                 <div className="mt-4 overflow-x-auto">
                   <table className="w-full text-left text-xs">
@@ -879,10 +1092,11 @@ export default function OfficerPortal({
                             <td className="py-2.5">
                               <button
                                 type="button"
+                                disabled={loadingStudentId === st.user_id}
                                 onClick={() => handleSelectStudent(st.user_id)}
-                                className="rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-[11px] font-bold text-indigo-700 hover:bg-indigo-100 dark:border-indigo-500/30 dark:bg-indigo-500/15 dark:text-indigo-300"
+                                className="rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-[11px] font-bold text-indigo-700 hover:bg-indigo-100 disabled:opacity-50 dark:border-indigo-500/30 dark:bg-indigo-500/15 dark:text-indigo-300"
                               >
-                                Eligibility →
+                                {loadingStudentId === st.user_id ? "Loading..." : "Eligibility →"}
                               </button>
                             </td>
                           </tr>
@@ -970,6 +1184,7 @@ export default function OfficerPortal({
                 <div className="flex flex-wrap gap-2">
                   <input
                     type="text"
+                    aria-label="Filter applications by company"
                     value={appFilterCompany}
                     onChange={(e) => setAppFilterCompany(e.target.value)}
                     placeholder="Filter company..."
@@ -977,6 +1192,7 @@ export default function OfficerPortal({
                   />
                   <input
                     type="text"
+                    aria-label="Filter applications by stage"
                     value={appFilterStatus}
                     onChange={(e) => setAppFilterStatus(e.target.value)}
                     placeholder="Filter stage..."
@@ -984,13 +1200,30 @@ export default function OfficerPortal({
                   />
                   <button
                     type="button"
+                    disabled={appsLoading}
                     onClick={loadApplications}
-                    className="rounded-xl bg-indigo-600 px-3.5 py-1.5 text-xs font-bold text-white hover:bg-indigo-700"
+                    className="rounded-xl bg-indigo-600 px-3.5 py-1.5 text-xs font-bold text-white hover:bg-indigo-700 disabled:opacity-50"
                   >
-                    Filter
+                    {appsLoading ? "Filtering..." : "Filter"}
                   </button>
                 </div>
               </div>
+
+              {appsError && (
+                <div
+                  role="alert"
+                  className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-700 dark:border-red-500/30 dark:bg-red-500/10 dark:text-red-200"
+                >
+                  <span>{appsError}</span>
+                  <button
+                    type="button"
+                    onClick={loadApplications}
+                    className="rounded-lg border border-red-300 bg-white px-3 py-1 font-bold text-red-700 hover:bg-red-50 dark:border-red-500/40 dark:bg-red-500/15 dark:text-red-200"
+                  >
+                    Retry
+                  </button>
+                </div>
+              )}
 
               <div className="mt-4 overflow-x-auto">
                 <table className="w-full text-left text-xs">
@@ -1055,13 +1288,34 @@ export default function OfficerPortal({
                 </div>
                 <button
                   type="button"
+                  aria-label="Refresh interview candidates"
+                  disabled={appsLoading}
                   onClick={loadApplications}
-                  className="rounded-xl border border-slate-200 p-2 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300"
+                  className="rounded-xl border border-slate-200 p-2 text-slate-600 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:text-slate-300"
                 >
-                  <RefreshCw className="h-3.5 w-3.5" />
+                  <RefreshCw className={`h-3.5 w-3.5 ${appsLoading ? "animate-spin" : ""}`} />
                 </button>
               </div>
-              {interviewRows.length === 0 ? (
+              {appsError && (
+                <div
+                  role="alert"
+                  className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-700 dark:border-red-500/30 dark:bg-red-500/10 dark:text-red-200"
+                >
+                  <span>{appsError}</span>
+                  <button
+                    type="button"
+                    onClick={loadApplications}
+                    className="rounded-lg border border-red-300 bg-white px-3 py-1 font-bold text-red-700 hover:bg-red-50 dark:border-red-500/40 dark:bg-red-500/15 dark:text-red-200"
+                  >
+                    Retry
+                  </button>
+                </div>
+              )}
+              {appsLoading ? (
+                <p className="py-10 text-center text-xs text-slate-500">
+                  Loading interview candidates...
+                </p>
+              ) : interviewRows.length === 0 ? (
                 <div className="mt-4 rounded-xl border border-dashed border-slate-200 p-10 text-center text-xs text-slate-500 dark:border-slate-800">
                   No students are currently in Assessment or Interview stages.
                 </div>
@@ -1093,13 +1347,43 @@ export default function OfficerPortal({
           {section === "analytics" && (
             <div className="space-y-6">
               <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900">
-                <h2 className="text-sm font-bold text-slate-900 dark:text-white">
-                  Per-Drive Deterministic Eligibility Breakdown
-                </h2>
-                <p className="mt-1 text-xs text-slate-500">
-                  Computed directly from persisted student profiles and published notices in{" "}
-                  {authIdentity?.institution?.institution_name}.
-                </p>
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+                      Per-Drive Deterministic Eligibility Breakdown
+                    </h2>
+                    <p className="mt-1 text-xs text-slate-500">
+                      Computed directly from persisted student profiles and published notices in{" "}
+                      {authIdentity?.institution?.institution_name}.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    aria-label="Refresh analytics"
+                    disabled={dashLoading}
+                    onClick={loadDashboard}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:text-slate-300"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${dashLoading ? "animate-spin" : ""}`} />
+                    Refresh
+                  </button>
+                </div>
+
+                {dashError && (
+                  <div
+                    role="alert"
+                    className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-700 dark:border-red-500/30 dark:bg-red-500/10 dark:text-red-200"
+                  >
+                    <span>{dashError}</span>
+                    <button
+                      type="button"
+                      onClick={loadDashboard}
+                      className="rounded-lg border border-red-300 bg-white px-3 py-1 font-bold text-red-700 hover:bg-red-50 dark:border-red-500/40 dark:bg-red-500/15 dark:text-red-200"
+                    >
+                      Retry
+                    </button>
+                  </div>
+                )}
 
                 <div className="mt-4 overflow-x-auto">
                   <table className="w-full text-left text-xs">
@@ -1167,6 +1451,7 @@ export default function OfficerPortal({
                 <input
                   type="text"
                   required
+                  aria-label="Announcement title"
                   value={annTitle}
                   onChange={(e) => setAnnTitle(e.target.value)}
                   placeholder="Announcement title"
@@ -1175,6 +1460,7 @@ export default function OfficerPortal({
                 <textarea
                   required
                   rows={3}
+                  aria-label="Announcement body"
                   value={annBody}
                   onChange={(e) => setAnnBody(e.target.value)}
                   placeholder="Drive update, pre-placement talk details, or schedule change..."
@@ -1182,6 +1468,7 @@ export default function OfficerPortal({
                 />
                 <div className="flex items-center gap-3">
                   <select
+                    aria-label="Announcement priority"
                     value={annPriority}
                     onChange={(e) => setAnnPriority(e.target.value)}
                     className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-800 dark:text-white"
@@ -1192,15 +1479,36 @@ export default function OfficerPortal({
                   </select>
                   <button
                     type="submit"
-                    className="rounded-xl bg-indigo-600 px-4 py-2 text-xs font-bold text-white hover:bg-indigo-700"
+                    disabled={annPublishing}
+                    className="rounded-xl bg-indigo-600 px-4 py-2 text-xs font-bold text-white hover:bg-indigo-700 disabled:opacity-50"
                   >
-                    Publish Announcement
+                    {annPublishing ? "Publishing..." : "Publish Announcement"}
                   </button>
                 </div>
               </form>
 
+              {annError && (
+                <div
+                  role="alert"
+                  className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-700 dark:border-red-500/30 dark:bg-red-500/10 dark:text-red-200"
+                >
+                  <span>{annError}</span>
+                  <button
+                    type="button"
+                    onClick={loadAnnouncements}
+                    className="rounded-lg border border-red-300 bg-white px-3 py-1 font-bold text-red-700 hover:bg-red-50 dark:border-red-500/40 dark:bg-red-500/15 dark:text-red-200"
+                  >
+                    Retry
+                  </button>
+                </div>
+              )}
+
               <div className="mt-6 space-y-2.5">
-                {announcements.length === 0 ? (
+                {annLoading ? (
+                  <p className="py-6 text-center text-xs text-slate-500">
+                    Loading announcements...
+                  </p>
+                ) : announcements.length === 0 ? (
                   <p className="text-xs text-slate-500">No announcements published yet.</p>
                 ) : (
                   announcements.map((a) => (
@@ -1265,6 +1573,7 @@ export default function OfficerPortal({
                   <input
                     type="email"
                     required
+                    aria-label="Co-officer email address"
                     value={inviteEmail}
                     onChange={(e) => setInviteEmail(e.target.value)}
                     placeholder="co-officer@campus.edu"
@@ -1325,6 +1634,22 @@ export default function OfficerPortal({
                   </div>
                 )}
 
+                {invitationsError && (
+                  <div
+                    role="alert"
+                    className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-700 dark:border-red-500/30 dark:bg-red-500/10 dark:text-red-200"
+                  >
+                    <span>{invitationsError}</span>
+                    <button
+                      type="button"
+                      onClick={loadInvitations}
+                      className="rounded-lg border border-red-300 bg-white px-3 py-1 font-bold text-red-700 hover:bg-red-50 dark:border-red-500/40 dark:bg-red-500/15 dark:text-red-200"
+                    >
+                      Retry
+                    </button>
+                  </div>
+                )}
+
                 <div className="mt-5 overflow-x-auto">
                   <table className="w-full text-left text-xs">
                     <thead className="border-b border-slate-200 text-slate-500 dark:border-slate-800">
@@ -1372,10 +1697,11 @@ export default function OfficerPortal({
                                 {st === "pending" ? (
                                   <button
                                     type="button"
+                                    disabled={revokingInviteId === inv.invitation_id}
                                     onClick={() => handleRevokeInvite(inv)}
-                                    className="rounded-lg border border-red-200 bg-red-50 px-2.5 py-1 text-[11px] font-bold text-red-700 hover:bg-red-100 dark:border-red-500/30 dark:bg-red-500/10 dark:text-red-300"
+                                    className="rounded-lg border border-red-200 bg-red-50 px-2.5 py-1 text-[11px] font-bold text-red-700 hover:bg-red-100 disabled:opacity-50 dark:border-red-500/30 dark:bg-red-500/10 dark:text-red-300"
                                   >
-                                    Revoke
+                                    {revokingInviteId === inv.invitation_id ? "Revoking..." : "Revoke"}
                                   </button>
                                 ) : (
                                   <span className="text-[11px] text-slate-400">{st}</span>
@@ -1427,6 +1753,7 @@ export default function OfficerPortal({
                   <input
                     type="password"
                     required
+                    aria-label="Current password"
                     value={curPass}
                     onChange={(e) => setCurPass(e.target.value)}
                     placeholder="Current password"
@@ -1435,16 +1762,18 @@ export default function OfficerPortal({
                   <input
                     type="password"
                     required
+                    aria-label="New strong password"
                     value={newPass}
                     onChange={(e) => setNewPass(e.target.value)}
-                    placeholder="New strong password"
+                    placeholder="New strong password (8+ chars)"
                     className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-800 dark:text-white"
                   />
                   <button
                     type="submit"
-                    className="rounded-xl bg-indigo-600 px-4 py-2 text-xs font-bold text-white hover:bg-indigo-700"
+                    disabled={passwordSaving}
+                    className="rounded-xl bg-indigo-600 px-4 py-2 text-xs font-bold text-white hover:bg-indigo-700 disabled:opacity-50"
                   >
-                    Update Password
+                    {passwordSaving ? "Updating..." : "Update Password"}
                   </button>
                 </form>
               </div>

@@ -1,13 +1,15 @@
 """Provider-agnostic live job search abstraction and Jooble REST API integration."""
 
+import concurrent.futures
 import html
+import logging
 import re
 from abc import ABC, abstractmethod
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 
 from app.agents.exceptions import ToolExecutionError
 from app.tools.base import BaseTool, ToolInput, ToolResult
@@ -19,11 +21,27 @@ from app.tools.job_enrichment import (
     score_job_relevance,
 )
 
+logger = logging.getLogger(__name__)
+
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _WHITESPACE_RE = re.compile(r"\s+")
 _PLACEHOLDER_KEYS = frozenset(
     {"your_jooble_api_key_here", "changeme", "replace_me"}
 )
+MAX_RAW_PROVIDER_JOBS = 100
+DEFAULT_MAX_CONCURRENT_PROVIDERS = 4
+
+
+def _build_http_timeout(timeout_seconds: float) -> httpx.Timeout:
+    """Build bounded granular connect/read/write/pool timeouts for external job APIs."""
+    read_timeout = max(0.5, float(timeout_seconds))
+    connect_timeout = min(5.0, read_timeout)
+    return httpx.Timeout(
+        connect=connect_timeout,
+        read=read_timeout,
+        write=connect_timeout,
+        pool=connect_timeout,
+    )
 
 
 def _clean_text(value: object, *, max_length: Optional[int] = None) -> Optional[str]:
@@ -197,7 +215,7 @@ class RemotiveJobProvider(BaseJobProvider):
         self,
         *,
         base_url: str = "https://remotive.com/api/remote-jobs",
-        timeout_seconds: float = 15.0,
+        timeout_seconds: float = 10.0,
         transport: Optional[httpx.BaseTransport] = None,
     ) -> None:
         self._base_url = base_url.strip().rstrip("/")
@@ -213,9 +231,15 @@ class RemotiveJobProvider(BaseJobProvider):
         result_on_page: int = 10,
         salary: Optional[int] = None,
     ) -> Tuple[List[Dict[str, Any]], int]:
-        params = {"search": keywords, "limit": min(max(result_on_page, 1), 30)}
+        safe_page = max(int(page), 1)
+        safe_limit = min(max(int(result_on_page), 1), 30)
+        fetch_limit = min(safe_page * safe_limit, MAX_RAW_PROVIDER_JOBS)
+        params = {"search": keywords, "limit": fetch_limit}
         try:
-            with httpx.Client(timeout=self._timeout_seconds, transport=self._transport) as client:
+            with httpx.Client(
+                timeout=_build_http_timeout(self._timeout_seconds),
+                transport=self._transport,
+            ) as client:
                 response = client.get(self._base_url, params=params)
             if response.status_code == 429:
                 raise ToolExecutionError("Remotive API rate limit reached.") from None
@@ -231,12 +255,17 @@ class RemotiveJobProvider(BaseJobProvider):
         except ValueError:
             raise ToolExecutionError("Remotive returned an invalid JSON response.") from None
 
-        raw_jobs = payload.get("jobs") if isinstance(payload, dict) else None
-        if not isinstance(raw_jobs, list):
-            return [], 0
+        if not isinstance(payload, dict):
+            raise ToolExecutionError("Remotive returned an unexpected response structure.")
+        if "jobs" not in payload or not isinstance(payload.get("jobs"), list):
+            raise ToolExecutionError("Remotive returned a malformed jobs list.")
+
+        raw_jobs = payload["jobs"]
+        offset = (safe_page - 1) * safe_limit
+        page_slice = raw_jobs[offset : offset + safe_limit]
 
         enriched: List[Dict[str, Any]] = []
-        for item in raw_jobs[:result_on_page]:
+        for item in page_slice:
             if not isinstance(item, dict):
                 continue
             title = _clean_text(item.get("title"), max_length=200)
@@ -265,15 +294,167 @@ class RemotiveJobProvider(BaseJobProvider):
             }
             enriched.append(enrich_job_dict(base_dict))
 
-        total_count = int(payload.get("job-count", len(enriched))) if isinstance(payload, dict) else len(enriched)
+        raw_total = payload.get("job-count", len(enriched))
+        try:
+            total_count = int(raw_total)
+        except (TypeError, ValueError):
+            total_count = len(enriched)
+        return enriched, max(total_count, len(enriched))
+
+
+class JoobleJobProvider(BaseJobProvider):
+    """Provider client for the official Jooble REST API with strict secret isolation."""
+
+    provider_name = "Jooble"
+
+    def __init__(
+        self,
+        api_key: Union[str, SecretStr],
+        *,
+        base_url: str = "https://in.jooble.org/api",
+        timeout_seconds: float = 12.0,
+        transport: Optional[httpx.BaseTransport] = None,
+    ) -> None:
+        raw_key = (
+            api_key.get_secret_value()
+            if isinstance(api_key, SecretStr)
+            else str(api_key or "")
+        ).strip()
+        if not raw_key or raw_key.lower() in _PLACEHOLDER_KEYS:
+            raise ValueError("A valid Jooble API key is required.")
+
+        cleaned_base = (base_url or "").strip().rstrip("/")
+        if not cleaned_base.startswith("https://"):
+            raise ValueError("Jooble base_url must use https://.")
+
+        self._api_key = SecretStr(raw_key)
+        self._base_url = cleaned_base
+        self._timeout_seconds = timeout_seconds
+        self._transport = transport
+
+    def __repr__(self) -> str:
+        return (
+            f"JoobleJobProvider(provider={self.provider_name!r}, "
+            f"base_url={self._base_url!r})"
+        )
+
+    def fetch_jobs(
+        self,
+        *,
+        keywords: str,
+        location: str,
+        page: int = 1,
+        result_on_page: int = 10,
+        salary: Optional[int] = None,
+    ) -> Tuple[List[Dict[str, Any]], int]:
+        safe_page = max(int(page), 1)
+        safe_limit = min(max(int(result_on_page), 1), 30)
+        request_payload: Dict[str, Any] = {
+            "keywords": keywords,
+            "location": location,
+            "page": safe_page,
+            "ResultOnPage": safe_limit,
+        }
+        if salary is not None:
+            request_payload["salary"] = salary
+
+        # Extract the secret only at request time and never include the URL in errors.
+        endpoint_url = f"{self._base_url}/{self._api_key.get_secret_value()}"
+
+        try:
+            with httpx.Client(
+                timeout=_build_http_timeout(self._timeout_seconds),
+                transport=self._transport,
+            ) as client:
+                response = client.post(
+                    endpoint_url,
+                    json=request_payload,
+                    headers={"Content-Type": "application/json"},
+                )
+
+            if response.status_code in (401, 403):
+                raise ToolExecutionError(
+                    "Jooble rejected the API credentials. Verify the configured key and region."
+                ) from None
+
+            if response.status_code == 429:
+                raise ToolExecutionError(
+                    "Jooble API rate limit reached. Please retry later."
+                ) from None
+
+            if response.status_code != 200:
+                raise ToolExecutionError(
+                    f"Jooble job search failed with HTTP {response.status_code}."
+                ) from None
+
+            result = response.json()
+        except ToolExecutionError:
+            raise
+        except httpx.TimeoutException:
+            raise ToolExecutionError("Jooble job search request timed out.") from None
+        except httpx.RequestError:
+            raise ToolExecutionError("Could not connect to Jooble job search API.") from None
+        except ValueError:
+            raise ToolExecutionError("Jooble returned an invalid JSON response.") from None
+
+        if not isinstance(result, dict):
+            raise ToolExecutionError("Jooble returned an unexpected response structure.")
+
+        raw_jobs = result.get("jobs")
+        if raw_jobs is None:
+            raw_jobs = []
+        if not isinstance(raw_jobs, list):
+            raise ToolExecutionError("Jooble returned a malformed jobs list.")
+
+        enriched: List[Dict[str, Any]] = []
+        for raw_job in raw_jobs[:MAX_RAW_PROVIDER_JOBS]:
+            if not isinstance(raw_job, dict):
+                continue
+            title = _clean_text(raw_job.get("title"), max_length=200)
+            if not title:
+                continue
+            raw_url = _clean_text(raw_job.get("link"))
+            if raw_url and not raw_url.startswith(("http://", "https://")):
+                raw_url = None
+            raw_id = raw_job.get("id")
+            base_dict = {
+                "job_id": str(raw_id) if raw_id is not None else None,
+                "title": title,
+                "company": _clean_text(raw_job.get("company"), max_length=160),
+                "location": _clean_text(raw_job.get("location"), max_length=160),
+                "description": _clean_text(raw_job.get("snippet"), max_length=450),
+                "salary": _clean_text(raw_job.get("salary"), max_length=120),
+                "employment_type": _clean_text(raw_job.get("type"), max_length=80),
+                "source": _clean_text(raw_job.get("source"), max_length=120) or self.provider_name,
+                "provider": self.provider_name,
+                "url": raw_url,
+                "updated_at": _clean_text(raw_job.get("updated"), max_length=64),
+                "is_live_result": True,
+                "eligibility_verified": False,
+            }
+            enriched.append(enrich_job_dict(base_dict))
+
+        raw_total = result.get("totalCount", len(enriched))
+        try:
+            total_count = int(raw_total)
+        except (TypeError, ValueError):
+            total_count = len(enriched)
         return enriched, max(total_count, len(enriched))
 
 
 class MultiProviderJobSearchService:
-    """Aggregates, normalizes, deduplicates, and ranks results across pluggable providers."""
+    """Aggregates, normalizes, deduplicates, and ranks results concurrently across pluggable providers."""
 
-    def __init__(self, providers: Sequence[BaseJobProvider]) -> None:
+    def __init__(
+        self,
+        providers: Sequence[BaseJobProvider],
+        *,
+        per_provider_timeout_seconds: float = 15.0,
+        max_workers: int = DEFAULT_MAX_CONCURRENT_PROVIDERS,
+    ) -> None:
         self._providers = list(providers)
+        self._per_provider_timeout_seconds = max(0.05, float(per_provider_timeout_seconds))
+        self._max_workers = max(1, int(max_workers))
 
     def search(
         self,
@@ -292,12 +473,12 @@ class MultiProviderJobSearchService:
         max_annual_salary_inr: Optional[int] = None,
     ) -> JobSearchPayload:
         all_jobs: List[Dict[str, Any]] = []
-        providers_queried: List[str] = []
+        providers_queried: List[str] = [p.provider_name for p in self._providers]
         provider_errors: Dict[str, str] = {}
         total_count = 0
 
-        for provider in self._providers:
-            providers_queried.append(provider.provider_name)
+        if len(self._providers) == 1:
+            provider = self._providers[0]
             try:
                 p_jobs, p_total = provider.fetch_jobs(
                     keywords=keywords,
@@ -307,11 +488,64 @@ class MultiProviderJobSearchService:
                     salary=salary,
                 )
                 all_jobs.extend(p_jobs)
-                total_count += p_total
+                try:
+                    total_count += max(int(p_total), 0)
+                except (TypeError, ValueError):
+                    total_count += len(p_jobs)
             except ToolExecutionError as exc:
                 provider_errors[provider.provider_name] = str(exc)
+            except Exception:
+                logger.warning("Unexpected error from job provider %s", provider.provider_name)
+                provider_errors[provider.provider_name] = f"{provider.provider_name} job search failed unexpectedly."
+        elif len(self._providers) > 1:
+            worker_count = min(len(self._providers), self._max_workers)
+            executor = concurrent.futures.ThreadPoolExecutor(max_workers=worker_count)
+            futures: List[Tuple[BaseJobProvider, concurrent.futures.Future]] = []
+            try:
+                for provider in self._providers:
+                    fut = executor.submit(
+                        provider.fetch_jobs,
+                        keywords=keywords,
+                        location=location,
+                        page=page,
+                        result_on_page=result_on_page,
+                        salary=salary,
+                    )
+                    futures.append((provider, fut))
+                _, not_done = concurrent.futures.wait(
+                    [f for _, f in futures],
+                    timeout=self._per_provider_timeout_seconds,
+                )
+                for provider, fut in futures:
+                    if fut in not_done:
+                        fut.cancel()
+                        provider_errors[provider.provider_name] = (
+                            f"{provider.provider_name} job search request timed out."
+                        )
+                        continue
+                    try:
+                        p_jobs, p_total = fut.result(timeout=0)
+                        if isinstance(p_jobs, list):
+                            all_jobs.extend(p_jobs)
+                            try:
+                                total_count += max(int(p_total), 0)
+                            except (TypeError, ValueError):
+                                total_count += len(p_jobs)
+                        else:
+                            provider_errors[provider.provider_name] = (
+                                f"{provider.provider_name} returned a malformed jobs list."
+                            )
+                    except ToolExecutionError as exc:
+                        provider_errors[provider.provider_name] = str(exc)
+                    except Exception:
+                        logger.warning("Unexpected error from job provider %s", provider.provider_name)
+                        provider_errors[provider.provider_name] = (
+                            f"{provider.provider_name} job search failed unexpectedly."
+                        )
+            finally:
+                executor.shutdown(wait=False, cancel_futures=True)
 
-        if not all_jobs and provider_errors and len(provider_errors) == len(self._providers):
+        if self._providers and len(provider_errors) == len(self._providers):
             first_err = next(iter(provider_errors.values()))
             raise ToolExecutionError(first_err)
 
@@ -333,6 +567,29 @@ class MultiProviderJobSearchService:
             min_annual_salary_inr=min_annual_salary_inr,
             max_annual_salary_inr=max_annual_salary_inr,
         )
+
+
+_NORMALIZED_JOB_FIELDS = frozenset(NormalizedJob.model_fields.keys())
+
+
+def _build_normalized_job(item: Any) -> Optional[NormalizedJob]:
+    """Safely validate and coerce one raw job dict without crashing on malformed provider fields."""
+    if not isinstance(item, dict):
+        return None
+    title = _clean_text(item.get("title"), max_length=200)
+    if not title:
+        return None
+    cleaned = {k: v for k, v in item.items() if k in _NORMALIZED_JOB_FIELDS}
+    cleaned["title"] = title
+    raw_url = cleaned.get("url")
+    if raw_url is not None:
+        url_str = _clean_text(raw_url)
+        cleaned["url"] = url_str if (url_str and url_str.startswith(("http://", "https://"))) else None
+    try:
+        return NormalizedJob(**cleaned)
+    except (ValidationError, TypeError, ValueError):
+        logger.warning("Skipping malformed job listing during normalization.")
+        return None
 
 
 def _finalize_search_payload(
@@ -435,8 +692,14 @@ def _finalize_search_payload(
     else:
         filtered.sort(key=lambda item: -(item.get("relevance_score") or 0.0))
 
-    final_dicts = filtered[:result_on_page]
-    normalized_jobs: List[NormalizedJob] = [NormalizedJob(**item) for item in final_dicts]
+    safe_limit = min(max(int(result_on_page), 1), 30)
+    normalized_jobs: List[NormalizedJob] = []
+    for item in filtered:
+        if len(normalized_jobs) >= safe_limit:
+            break
+        norm = _build_normalized_job(item)
+        if norm is not None:
+            normalized_jobs.append(norm)
 
     try:
         total_count = max(int(raw_total), len(normalized_jobs))
@@ -484,25 +747,19 @@ class JoobleJobSearchTool(BaseJobSearchTool):
         api_key: Union[str, SecretStr],
         *,
         base_url: str = "https://in.jooble.org/api",
-        timeout_seconds: float = 20.0,
+        timeout_seconds: float = 12.0,
         transport: Optional[httpx.BaseTransport] = None,
     ) -> None:
-        raw_key = (
-            api_key.get_secret_value()
-            if isinstance(api_key, SecretStr)
-            else str(api_key or "")
-        ).strip()
-        if not raw_key or raw_key.lower() in _PLACEHOLDER_KEYS:
-            raise ValueError("A valid Jooble API key is required.")
-
-        cleaned_base = (base_url or "").strip().rstrip("/")
-        if not cleaned_base.startswith("https://"):
-            raise ValueError("Jooble base_url must use https://.")
-
-        self._api_key = SecretStr(raw_key)
-        self._base_url = cleaned_base
-        self._timeout_seconds = timeout_seconds
-        self._transport = transport
+        self._provider = JoobleJobProvider(
+            api_key=api_key,
+            base_url=base_url,
+            timeout_seconds=timeout_seconds,
+            transport=transport,
+        )
+        self._api_key = self._provider._api_key
+        self._base_url = self._provider._base_url
+        self._timeout_seconds = self._provider._timeout_seconds
+        self._transport = self._provider._transport
 
     def __repr__(self) -> str:
         return (
@@ -520,90 +777,13 @@ class JoobleJobSearchTool(BaseJobSearchTool):
         if len(location) < 2:
             raise ToolExecutionError("Search location must contain at least 2 characters.")
 
-        request_payload = {
-            "keywords": keywords,
-            "location": location,
-            "page": arguments.page,
-            "ResultOnPage": arguments.result_on_page,
-        }
-        if arguments.salary is not None:
-            request_payload["salary"] = arguments.salary
-
-        # Extract the secret only at request time and never include the URL in errors.
-        endpoint_url = f"{self._base_url}/{self._api_key.get_secret_value()}"
-
-        try:
-            with httpx.Client(
-                timeout=self._timeout_seconds,
-                transport=self._transport,
-            ) as client:
-                response = client.post(
-                    endpoint_url,
-                    json=request_payload,
-                    headers={"Content-Type": "application/json"},
-                )
-
-            if response.status_code in (401, 403):
-                raise ToolExecutionError(
-                    "Jooble rejected the API credentials. Verify the configured key and region."
-                ) from None
-
-            if response.status_code == 429:
-                raise ToolExecutionError(
-                    "Jooble API rate limit reached. Please retry later."
-                ) from None
-
-            if response.status_code != 200:
-                raise ToolExecutionError(
-                    f"Jooble job search failed with HTTP {response.status_code}."
-                ) from None
-
-            result = response.json()
-        except ToolExecutionError:
-            raise
-        except httpx.TimeoutException:
-            raise ToolExecutionError("Jooble job search request timed out.") from None
-        except httpx.RequestError:
-            raise ToolExecutionError("Could not connect to Jooble job search API.") from None
-        except ValueError:
-            raise ToolExecutionError("Jooble returned an invalid JSON response.") from None
-
-        if not isinstance(result, dict):
-            raise ToolExecutionError("Jooble returned an unexpected response structure.")
-
-        raw_jobs = result.get("jobs")
-        if raw_jobs is None:
-            raw_jobs = []
-        if not isinstance(raw_jobs, list):
-            raise ToolExecutionError("Jooble returned a malformed jobs list.")
-
-        raw_dicts = []
-        for raw_job in raw_jobs:
-            if not isinstance(raw_job, dict):
-                continue
-            title = _clean_text(raw_job.get("title"), max_length=200)
-            if not title:
-                continue
-            raw_url = _clean_text(raw_job.get("link"))
-            if raw_url and not raw_url.startswith(("http://", "https://")):
-                raw_url = None
-            raw_id = raw_job.get("id")
-            base_dict = {
-                "job_id": str(raw_id) if raw_id is not None else None,
-                "title": title,
-                "company": _clean_text(raw_job.get("company"), max_length=160),
-                "location": _clean_text(raw_job.get("location"), max_length=160),
-                "description": _clean_text(raw_job.get("snippet"), max_length=450),
-                "salary": _clean_text(raw_job.get("salary"), max_length=120),
-                "employment_type": _clean_text(raw_job.get("type"), max_length=80),
-                "source": _clean_text(raw_job.get("source"), max_length=120) or self.provider_name,
-                "provider": self.provider_name,
-                "url": raw_url,
-                "updated_at": _clean_text(raw_job.get("updated"), max_length=64),
-                "is_live_result": True,
-                "eligibility_verified": False,
-            }
-            raw_dicts.append(enrich_job_dict(base_dict))
+        raw_dicts, raw_total = self._provider.fetch_jobs(
+            keywords=keywords,
+            location=location,
+            page=arguments.page,
+            result_on_page=arguments.result_on_page,
+            salary=arguments.salary,
+        )
 
         payload = _finalize_search_payload(
             raw_dicts=raw_dicts,
@@ -614,7 +794,7 @@ class JoobleJobSearchTool(BaseJobSearchTool):
             location=location,
             page=arguments.page,
             result_on_page=arguments.result_on_page,
-            raw_total=result.get("totalCount", len(raw_dicts)),
+            raw_total=raw_total,
             exclude_experienced=arguments.exclude_experienced,
             work_mode=arguments.work_mode,
             skills=arguments.skills,

@@ -1,9 +1,13 @@
 """REST API routes for Notice Intelligence, Action Plans, and Application Timeline Memory."""
 
+import copy
 import logging
+import os
+import threading
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
@@ -39,6 +43,7 @@ from app.services.notice_eligibility import (
     persist_notice_evaluation,
     recalculate_notice_for_institution_students,
 )
+from app.services import notice_extractor as _notice_extractor
 from app.services.notice_extractor import (
     VALID_OPPORTUNITY_TYPES,
     NoticeProcessingError,
@@ -46,8 +51,12 @@ from app.services.notice_extractor import (
     extract_pdf_document,
     extract_text_document,
     parse_notice_pages,
-    save_uploaded_bytes,
     summarize_field_gaps,
+)
+from app.tools.database_tools import (
+    acquire_application_lock,
+    normalize_application_text,
+    validate_application_status_transition,
 )
 
 logger = logging.getLogger(__name__)
@@ -55,6 +64,179 @@ router = APIRouter(tags=["Notice Intelligence, Tasks & Applications"])
 
 VALID_TASK_STATUSES = frozenset({"Pending", "In Progress", "Completed"})
 VALID_TASK_PRIORITIES = frozenset({"high", "medium", "low"})
+UPLOAD_READ_CHUNK_BYTES = 256 * 1024  # 256 KB bounded read chunk
+
+_upload_locks_guard = threading.Lock()
+_upload_locks: Dict[Tuple[Any, ...], Tuple[threading.Lock, int]] = {}
+
+
+@contextmanager
+def _acquire_upload_dedup_lock(lock_key: Tuple[Any, ...]) -> Iterator[None]:
+    """Serialize concurrent in-process uploads sharing the same tenant/scope/SHA-256 key."""
+    with _upload_locks_guard:
+        entry = _upload_locks.get(lock_key)
+        if entry is None:
+            lock = threading.Lock()
+            _upload_locks[lock_key] = (lock, 1)
+        else:
+            lock, refcount = entry
+            _upload_locks[lock_key] = (lock, refcount + 1)
+    lock.acquire()
+    try:
+        yield
+    finally:
+        lock.release()
+        with _upload_locks_guard:
+            entry = _upload_locks.get(lock_key)
+            if entry is not None:
+                cur_lock, refcount = entry
+                if refcount <= 1:
+                    _upload_locks.pop(lock_key, None)
+                else:
+                    _upload_locks[lock_key] = (cur_lock, refcount - 1)
+
+
+async def _read_upload_bounded(
+    file: UploadFile,
+    *,
+    max_bytes: Optional[int] = None,
+    chunk_size: int = UPLOAD_READ_CHUNK_BYTES,
+) -> bytes:
+    """Read an uploaded file stream in bounded chunks, rejecting oversized or empty payloads early."""
+    limit = max_bytes if max_bytes is not None else _notice_extractor.MAX_UPLOAD_BYTES
+    buf = bytearray()
+    try:
+        while True:
+            chunk = await file.read(chunk_size)
+            if not chunk:
+                break
+            if len(buf) + len(chunk) > limit:
+                raise HTTPException(
+                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                    detail={
+                        "error_code": "FILE_TOO_LARGE",
+                        "message": f"Uploaded file exceeds the maximum allowed size of {limit // (1024 * 1024)} MB.",
+                    },
+                )
+            buf.extend(chunk)
+    except HTTPException:
+        raise
+    except Exception:
+        logger.warning("Failed to read uploaded notice file stream.")
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error_code": "UPLOAD_READ_ERROR",
+                "message": "Failed to read the uploaded file stream. Please try uploading again.",
+            },
+        ) from None
+    finally:
+        try:
+            await file.close()
+        except Exception:
+            logger.warning("Failed to close uploaded file handle cleanly.")
+
+    if len(buf) == 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error_code": "EMPTY_FILE",
+                "message": "Uploaded PDF file is empty.",
+            },
+        )
+    return bytes(buf)
+
+
+def _save_uploaded_bytes_atomic(data: bytes, extension: str) -> str:
+    """Atomically write raw upload bytes to isolated uploads/notices/ using a temp file + rename."""
+    safe_ext = extension.lower() if extension.lower() in _notice_extractor.ALLOWED_EXTENSIONS else ".bin"
+    uploads_root = _notice_extractor.UPLOADS_DIR.resolve()
+    uploads_root.mkdir(parents=True, exist_ok=True)
+    storage_key = f"{uuid4().hex}{safe_ext}"
+    target = (uploads_root / storage_key).resolve()
+    tmp_path = (uploads_root / f".{storage_key}.tmp").resolve()
+    if uploads_root not in target.parents or uploads_root not in tmp_path.parents:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Invalid upload storage path.",
+        )
+    try:
+        tmp_path.write_bytes(data)
+        os.replace(tmp_path, target)
+    except OSError:
+        logger.exception("Failed to write uploaded notice file atomically.")
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                logger.warning("Failed to remove temporary upload file after write error.")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Could not store uploaded notice file.",
+        ) from None
+    return storage_key
+
+
+def _cleanup_uploaded_file(db: Session, storage_key: Optional[str]) -> bool:
+    """Safely delete an uploaded file created by the current request if unreferenced by DB records."""
+    if not storage_key:
+        return False
+    if "/" in storage_key or "\\" in storage_key or ".." in storage_key:
+        logger.warning("Refusing cleanup for invalid storage_key pattern.")
+        return False
+    uploads_root = _notice_extractor.UPLOADS_DIR.resolve()
+    target = (uploads_root / storage_key).resolve()
+    if uploads_root not in target.parents:
+        logger.warning("Refusing cleanup outside uploads root directory.")
+        return False
+    try:
+        still_referenced = (
+            db.query(NoticeDocumentRecord.id)
+            .filter(NoticeDocumentRecord.storage_key == storage_key)
+            .first()
+            is not None
+        )
+    except SQLAlchemyError:
+        logger.warning("Refusing cleanup because DB reference check failed for uploaded file.")
+        return False
+    if still_referenced:
+        logger.warning("Refusing cleanup because storage_key is still referenced by a database record.")
+        return False
+    if target.exists() and target.is_file():
+        try:
+            target.unlink()
+            return True
+        except OSError:
+            logger.warning("Failed to remove orphaned uploaded notice file during rollback cleanup.")
+            return False
+    return False
+
+
+def _find_duplicate_notice(
+    db: Session,
+    *,
+    auth: AuthContext,
+    sha256_hash: str,
+) -> Optional[PlacementNoticeRecord]:
+    """Find an existing duplicate notice strictly within the caller's institution and visibility scope."""
+    q = (
+        db.query(PlacementNoticeRecord)
+        .join(NoticeDocumentRecord, PlacementNoticeRecord.document_pk == NoticeDocumentRecord.id)
+        .filter(
+            NoticeDocumentRecord.institution_id == auth.institution_id,
+            NoticeDocumentRecord.sha256_hash == sha256_hash,
+            PlacementNoticeRecord.institution_id == auth.institution_id,
+        )
+    )
+    if auth.is_officer:
+        q = q.filter(PlacementNoticeRecord.visibility.in_(["officer_draft", "institution_published"]))
+    else:
+        q = q.filter(
+            NoticeDocumentRecord.uploaded_by_user_id == auth.user_id,
+            PlacementNoticeRecord.visibility == "private_student",
+            PlacementNoticeRecord.created_by_user_id == auth.user_id,
+        )
+    return q.first()
 
 
 # ---------------------------------------------------------------------------
@@ -307,135 +489,154 @@ def _create_notice_from_extracted(
     extracted_doc: Dict[str, Any],
     original_filename: Optional[str],
     mime_type: Optional[str],
-    storage_key: Optional[str],
+    storage_key: Optional[str] = None,
+    raw_bytes_to_store: Optional[bytes] = None,
+    file_extension: Optional[str] = None,
     title_override: Optional[str] = None,
 ) -> Dict[str, Any]:
     visibility = "officer_draft" if auth.is_officer else "private_student"
     derived_scope_key = auth.institution_scope_key if auth.is_officer else auth.profile_key
-
-    # Duplicate upload detection strictly within the caller's own upload scope
-    dup_q = db.query(NoticeDocumentRecord).filter(
-        NoticeDocumentRecord.institution_id == auth.institution_id,
-        NoticeDocumentRecord.sha256_hash == extracted_doc["sha256_hash"],
+    lock_key = (
+        auth.institution_id,
+        "officer" if auth.is_officer else f"user:{auth.user_id}",
+        extracted_doc["sha256_hash"],
     )
-    if not auth.is_officer:
-        dup_q = dup_q.filter(NoticeDocumentRecord.uploaded_by_user_id == auth.user_id)
-    dup_doc = dup_q.first()
-    if dup_doc is not None and dup_doc.notices:
-        profile = (
-            db.query(StudentProfileRecord).filter(StudentProfileRecord.user_id == auth.user_id).first()
-            if auth.is_student
-            else None
-        )
-        return {
-            "duplicate": True,
-            "message": "This exact notice document was already uploaded.",
-            "warnings": extracted_doc.get("warnings") or [],
-            "notice": _serialize_notice(dup_doc.notices[0], auth=auth, student_profile=profile, include_detail=True),
-        }
 
-    parsed = parse_notice_pages(extracted_doc["pages"], filename=original_filename)
-
-    existing_notices = get_visible_notices_query(
-        db,
-        user_id=auth.user_id,
-        institution_id=auth.institution_id,
-        is_officer=auth.is_officer,
-    ).all()
-    cross_conflicts = detect_cross_notice_conflicts(
-        new_company=parsed["company_name"],
-        new_structured=parsed["structured_data"],
-        existing_notices=existing_notices,
-    )
-    all_conflicts = list(parsed["conflicts"]) + cross_conflicts
-    missing_fields, ambiguous_fields = summarize_field_gaps(parsed["structured_data"])
-    extraction_status = "conflict_detected" if all_conflicts else parsed["extraction_status"]
-
-    try:
-        doc_rec = NoticeDocumentRecord(
-            document_id=str(uuid4()),
-            scope_key=derived_scope_key,
-            institution_id=auth.institution_id,
-            uploaded_by_user_id=auth.user_id,
-            source_type=extracted_doc["source_type"],
-            original_filename=original_filename[:255] if original_filename else None,
-            mime_type=mime_type[:120] if mime_type else None,
-            file_size_bytes=extracted_doc["file_size_bytes"],
+    with _acquire_upload_dedup_lock(lock_key):
+        # Duplicate upload detection BEFORE any disk write, strictly scoped to institution & visibility
+        dup_notice = _find_duplicate_notice(
+            db,
+            auth=auth,
             sha256_hash=extracted_doc["sha256_hash"],
-            storage_key=storage_key,
-            page_count=extracted_doc["page_count"],
-            is_scanned=extracted_doc["is_scanned"],
-            ocr_used=extracted_doc["ocr_used"],
-            extracted_pages=extracted_doc["pages"],
-            raw_text=extracted_doc["raw_text"],
         )
-        db.add(doc_rec)
-        db.flush()
+        if dup_notice is not None:
+            profile = (
+                db.query(StudentProfileRecord).filter(StudentProfileRecord.user_id == auth.user_id).first()
+                if auth.is_student
+                else None
+            )
+            return {
+                "duplicate": True,
+                "message": "This exact notice document was already uploaded.",
+                "warnings": extracted_doc.get("warnings") or [],
+                "notice": _serialize_notice(dup_notice, auth=auth, student_profile=profile, include_detail=True),
+            }
 
-        notice_rec = PlacementNoticeRecord(
-            notice_id=str(uuid4()),
-            scope_key=derived_scope_key,
+        parsed = parse_notice_pages(extracted_doc["pages"], filename=original_filename)
+
+        existing_notices = get_visible_notices_query(
+            db,
+            user_id=auth.user_id,
             institution_id=auth.institution_id,
-            created_by_user_id=auth.user_id,
-            visibility=visibility,
-            document_pk=doc_rec.id,
-            title=(title_override or parsed["title"])[:255],
-            company_name=parsed["company_name"],
-            role_title=parsed["role_title"],
-            opportunity_type=parsed.get("opportunity_type", "UNKNOWN"),
-            status="draft_review",
-            extraction_status=extraction_status,
-            current_version=1,
-            structured_data=parsed["structured_data"],
-            conflicts=all_conflicts,
-            missing_fields=missing_fields,
-            ambiguous_fields=ambiguous_fields,
-            deadline_iso=parsed["deadline_iso"],
+            is_officer=auth.is_officer,
+        ).all()
+        cross_conflicts = detect_cross_notice_conflicts(
+            new_company=parsed["company_name"],
+            new_structured=parsed["structured_data"],
+            existing_notices=existing_notices,
         )
-        db.add(notice_rec)
-        db.flush()
+        all_conflicts = list(parsed["conflicts"]) + cross_conflicts
+        missing_fields, ambiguous_fields = summarize_field_gaps(parsed["structured_data"])
+        extraction_status = "conflict_detected" if all_conflicts else parsed["extraction_status"]
 
-        db.add(
-            NoticeVersionRecord(
-                notice_pk=notice_rec.id,
-                version_number=1,
+        created_storage_key: Optional[str] = None
+        effective_storage_key = storage_key
+        if effective_storage_key is None and raw_bytes_to_store is not None:
+            created_storage_key = _save_uploaded_bytes_atomic(raw_bytes_to_store, file_extension or ".pdf")
+            effective_storage_key = created_storage_key
+
+        try:
+            doc_rec = NoticeDocumentRecord(
+                document_id=str(uuid4()),
+                scope_key=derived_scope_key,
+                institution_id=auth.institution_id,
+                uploaded_by_user_id=auth.user_id,
+                source_type=extracted_doc["source_type"],
+                original_filename=original_filename[:255] if original_filename else None,
+                mime_type=mime_type[:120] if mime_type else None,
+                file_size_bytes=extracted_doc["file_size_bytes"],
+                sha256_hash=extracted_doc["sha256_hash"],
+                storage_key=effective_storage_key,
+                page_count=extracted_doc["page_count"],
+                is_scanned=extracted_doc["is_scanned"],
+                ocr_used=extracted_doc["ocr_used"],
+                extracted_pages=extracted_doc["pages"],
+                raw_text=extracted_doc["raw_text"],
+            )
+            db.add(doc_rec)
+            db.flush()
+
+            notice_rec = PlacementNoticeRecord(
+                notice_id=str(uuid4()),
+                scope_key=derived_scope_key,
+                institution_id=auth.institution_id,
+                created_by_user_id=auth.user_id,
+                visibility=visibility,
+                document_pk=doc_rec.id,
+                title=(title_override or parsed["title"])[:255],
+                company_name=parsed["company_name"],
+                role_title=parsed["role_title"],
+                opportunity_type=parsed.get("opportunity_type", "UNKNOWN"),
+                status="draft_review",
+                extraction_status=extraction_status,
+                current_version=1,
                 structured_data=parsed["structured_data"],
                 conflicts=all_conflicts,
-                change_summary="Initial automated extraction (pending human review)",
-                approved=False,
+                missing_fields=missing_fields,
+                ambiguous_fields=ambiguous_fields,
+                deadline_iso=parsed["deadline_iso"],
             )
-        )
+            db.add(notice_rec)
+            db.flush()
 
-        profile = (
-            db.query(StudentProfileRecord)
-            .filter(StudentProfileRecord.user_id == auth.user_id)
-            .first()
-            if auth.is_student
-            else None
-        )
-        if auth.is_student:
-            persist_notice_evaluation(
-                db,
-                notice=notice_rec,
-                profile=profile,
-                user_id=auth.user_id,
-                institution_id=auth.institution_id,
+            db.add(
+                NoticeVersionRecord(
+                    notice_pk=notice_rec.id,
+                    version_number=1,
+                    structured_data=parsed["structured_data"],
+                    conflicts=all_conflicts,
+                    change_summary="Initial automated extraction (pending human review)",
+                    approved=False,
+                )
             )
-        db.commit()
-        db.refresh(notice_rec)
-    except SQLAlchemyError:
-        db.rollback()
-        logger.exception("Database error while persisting uploaded placement notice.")
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Could not persist uploaded notice to PostgreSQL.",
-        ) from None
 
-    return {
-        "duplicate": False,
-        "warnings": extracted_doc.get("warnings") or [],
-        "notice": _serialize_notice(notice_rec, auth=auth, student_profile=profile, include_detail=True),
-    }
+            profile = (
+                db.query(StudentProfileRecord)
+                .filter(StudentProfileRecord.user_id == auth.user_id)
+                .first()
+                if auth.is_student
+                else None
+            )
+            if auth.is_student:
+                persist_notice_evaluation(
+                    db,
+                    notice=notice_rec,
+                    profile=profile,
+                    user_id=auth.user_id,
+                    institution_id=auth.institution_id,
+                )
+            db.commit()
+            db.refresh(notice_rec)
+        except SQLAlchemyError:
+            db.rollback()
+            if created_storage_key:
+                _cleanup_uploaded_file(db, created_storage_key)
+            logger.exception("Database error while persisting uploaded placement notice.")
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Could not persist uploaded notice to PostgreSQL.",
+            ) from None
+        except Exception:
+            db.rollback()
+            if created_storage_key:
+                _cleanup_uploaded_file(db, created_storage_key)
+            raise
+
+        return {
+            "duplicate": False,
+            "warnings": extracted_doc.get("warnings") or [],
+            "notice": _serialize_notice(notice_rec, auth=auth, student_profile=profile, include_detail=True),
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -453,7 +654,7 @@ async def upload_notice_file(
 ) -> Dict[str, Any]:
     """Upload a PDF or plain-text placement notice (officer draft for officers; private notice for students)."""
     del scope_key  # Server derives scope strictly from authenticated identity
-    raw_bytes = await file.read()
+    raw_bytes = await _read_upload_bounded(file)
     try:
         extracted = extract_pdf_document(
             raw_bytes,
@@ -467,14 +668,15 @@ async def upload_notice_file(
         ) from None
 
     ext = Path(file.filename or "notice.pdf").suffix.lower() or ".pdf"
-    storage_key = save_uploaded_bytes(raw_bytes, ext)
     return _create_notice_from_extracted(
         db,
         auth=auth,
         extracted_doc=extracted,
         original_filename=file.filename,
         mime_type=file.content_type,
-        storage_key=storage_key,
+        storage_key=None,
+        raw_bytes_to_store=raw_bytes,
+        file_extension=ext,
         title_override=title,
     )
 
@@ -562,6 +764,251 @@ def get_notice_detail(
     return _serialize_notice(notice, auth=auth, student_profile=profile, include_detail=True)
 
 
+def _get_structured_str(sd: Dict[str, Any], section: str, key: str) -> Optional[str]:
+    sec = sd.get(section)
+    if not isinstance(sec, dict):
+        return None
+    item = sec.get(key)
+    val = item.get("value") if isinstance(item, dict) else item
+    if val is None:
+        return None
+    text = str(val).strip()
+    return text or None
+
+
+def _set_structured_field(
+    sd: Dict[str, Any],
+    section: str,
+    key: str,
+    value: Optional[str],
+    *,
+    approve: bool,
+    fallback_source: str = "Updated during manual review.",
+) -> None:
+    sec = sd.setdefault(section, {})
+    if not isinstance(sec, dict):
+        sec = {}
+        sd[section] = sec
+    prev = sec.get(key) if isinstance(sec.get(key), dict) else {}
+    if value is None or not str(value).strip():
+        sec[key] = {
+            **prev,
+            "value": None,
+            "status": "Missing",
+            "confidence": 0.0,
+        }
+        return
+    next_status = "Confirmed" if approve else (
+        prev.get("status")
+        if prev.get("status") in ("Unverified", "Confirmed", "Ambiguous")
+        else "Unverified"
+    )
+    sec[key] = {
+        "value": value,
+        "source_text": prev.get("source_text") or fallback_source,
+        "page": prev.get("page"),
+        "paragraph": prev.get("paragraph"),
+        "confidence": max(float(prev.get("confidence") or 0.0), 1.0 if approve else 0.9),
+        "status": next_status,
+    }
+
+
+def _sync_review_structured_data(
+    notice: PlacementNoticeRecord,
+    payload: NoticeReviewRequest,
+) -> Tuple[str, Optional[str], Optional[str], str, Optional[str], Dict[str, Any], List[Dict[str, Any]]]:
+    """Build synchronized SQL column values, structured JSON, and conflicts without mutating ORM state."""
+    fields_set = payload.model_fields_set
+    updated_structured: Dict[str, Any] = (
+        copy.deepcopy(payload.structured_data)
+        if payload.structured_data is not None
+        else copy.deepcopy(notice.structured_data or {})
+    )
+
+    resolved_title = (
+        payload.title.strip()[:255]
+        if ("title" in fields_set and payload.title and payload.title.strip())
+        else notice.title
+    )
+
+    # 1. Opportunity type validation & bidirectional sync
+    if "opportunity_type" in fields_set and payload.opportunity_type is not None:
+        norm_type = payload.opportunity_type.strip().upper().replace("-", "_")
+        if norm_type not in VALID_OPPORTUNITY_TYPES:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="opportunity_type must be ON_CAMPUS, POOL_CAMPUS, OFF_CAMPUS, or UNKNOWN.",
+            )
+        resolved_opp_type = norm_type
+        _set_structured_field(
+            updated_structured,
+            "opportunity",
+            "opportunity_type",
+            resolved_opp_type,
+            approve=payload.approve,
+            fallback_source="Reviewed and confirmed by Placement Officer.",
+        )
+    else:
+        sd_ot_val = _get_structured_str(updated_structured, "opportunity", "opportunity_type")
+        if sd_ot_val is not None:
+            cand_ot = sd_ot_val.upper().replace("-", "_")
+            if cand_ot not in VALID_OPPORTUNITY_TYPES:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="opportunity_type must be ON_CAMPUS, POOL_CAMPUS, OFF_CAMPUS, or UNKNOWN.",
+                )
+            resolved_opp_type = cand_ot
+            _set_structured_field(
+                updated_structured,
+                "opportunity",
+                "opportunity_type",
+                resolved_opp_type,
+                approve=payload.approve,
+                fallback_source="Reviewed and confirmed by Placement Officer.",
+            )
+        else:
+            resolved_opp_type = getattr(notice, "opportunity_type", "UNKNOWN") or "UNKNOWN"
+
+    # 2. Company name bidirectional sync
+    if "company_name" in fields_set:
+        resolved_company = (
+            (payload.company_name.strip()[:255] or None)
+            if payload.company_name is not None
+            else None
+        )
+        _set_structured_field(
+            updated_structured,
+            "company",
+            "company_name",
+            resolved_company,
+            approve=payload.approve,
+        )
+    elif payload.structured_data is not None:
+        sd_company = _get_structured_str(updated_structured, "company", "company_name")
+        resolved_company = sd_company[:255] if sd_company else None
+    else:
+        resolved_company = notice.company_name
+
+    # 3. Role title bidirectional sync
+    if "role_title" in fields_set:
+        resolved_role = (
+            (payload.role_title.strip()[:255] or None)
+            if payload.role_title is not None
+            else None
+        )
+        _set_structured_field(
+            updated_structured,
+            "opportunity",
+            "role_title",
+            resolved_role,
+            approve=payload.approve,
+        )
+    elif payload.structured_data is not None:
+        sd_role = _get_structured_str(updated_structured, "opportunity", "role_title")
+        resolved_role = sd_role[:255] if sd_role else None
+    else:
+        resolved_role = notice.role_title
+
+    # 4. Deadline ISO bidirectional sync
+    if "deadline_iso" in fields_set:
+        resolved_deadline = (
+            (payload.deadline_iso.strip()[:64] or None)
+            if payload.deadline_iso is not None
+            else None
+        )
+        rec_sec = updated_structured.setdefault("recruitment", {})
+        if isinstance(rec_sec, dict):
+            rec_sec["deadline_iso"] = resolved_deadline
+            app_dl = rec_sec.get("application_deadline")
+            if resolved_deadline:
+                if (
+                    not isinstance(app_dl, dict)
+                    or app_dl.get("value") is None
+                    or app_dl.get("status") in ("Missing", "Ambiguous")
+                ):
+                    _set_structured_field(
+                        updated_structured,
+                        "recruitment",
+                        "application_deadline",
+                        resolved_deadline,
+                        approve=payload.approve,
+                        fallback_source="Confirmed ISO deadline from manual review.",
+                    )
+    elif payload.structured_data is not None:
+        rec_sec = updated_structured.get("recruitment") or {}
+        raw_dl_iso = rec_sec.get("deadline_iso") if isinstance(rec_sec, dict) else None
+        if raw_dl_iso is not None and str(raw_dl_iso).strip():
+            resolved_deadline = str(raw_dl_iso).strip()[:64]
+        else:
+            app_dl_meta = rec_sec.get("application_deadline") if isinstance(rec_sec, dict) else None
+            if (
+                isinstance(app_dl_meta, dict)
+                and app_dl_meta.get("value") is not None
+                and app_dl_meta.get("status") not in ("Missing", "Conflicting")
+            ):
+                resolved_deadline = _notice_extractor._try_parse_date_iso(str(app_dl_meta["value"]))
+            else:
+                resolved_deadline = None
+        if isinstance(rec_sec, dict):
+            rec_sec["deadline_iso"] = resolved_deadline
+    else:
+        resolved_deadline = notice.deadline_iso
+
+    # 5. Conflict reconciliation (consistent with Batch 2's manually Confirmed rules)
+    updated_conflicts: List[Dict[str, Any]] = (
+        copy.deepcopy(payload.conflicts)
+        if payload.conflicts is not None
+        else copy.deepcopy(notice.conflicts or [])
+    )
+    if payload.conflicts is not None:
+        remaining_conflict_fields = {str(c.get("field") or "") for c in updated_conflicts}
+        for sec_name, sec_dict in updated_structured.items():
+            if not isinstance(sec_dict, dict):
+                continue
+            for field_name, item in sec_dict.items():
+                if (
+                    isinstance(item, dict)
+                    and item.get("status") == "Conflicting"
+                    and item.get("value") is not None
+                    and f"{sec_name}.{field_name}" not in remaining_conflict_fields
+                ):
+                    item["status"] = "Confirmed" if payload.approve else "Unverified"
+    else:
+        filtered_conflicts: List[Dict[str, Any]] = []
+        for c in updated_conflicts:
+            field_path = str(c.get("field") or "")
+            if "." in field_path:
+                sec_name, field_name = field_path.split(".", 1)
+                meta = (updated_structured.get(sec_name) or {}).get(field_name)
+                if isinstance(meta, dict) and meta.get("status") == "Confirmed":
+                    continue
+            filtered_conflicts.append(c)
+        updated_conflicts = filtered_conflicts
+
+    # 6. Mark reviewed non-missing, non-conflicting fields Confirmed on human approval
+    if payload.approve:
+        for section in updated_structured.values():
+            if not isinstance(section, dict):
+                continue
+            for item in section.values():
+                if (
+                    isinstance(item, dict)
+                    and item.get("value") is not None
+                    and item.get("status") not in ("Missing", "Conflicting")
+                ):
+                    item["status"] = "Confirmed"
+
+    return (
+        resolved_title,
+        resolved_company,
+        resolved_role,
+        resolved_opp_type,
+        resolved_deadline,
+        updated_structured,
+        updated_conflicts,
+    )
+
+
 @router.put("/api/notices/{notice_id}/review")
 def review_and_approve_notice(
     notice_id: str,
@@ -579,67 +1026,27 @@ def review_and_approve_notice(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Notice not found.")
     _assert_notice_editable(notice, auth)
 
-    updated_structured = (
-        payload.structured_data
-        if payload.structured_data is not None
-        else dict(notice.structured_data or {})
-    )
-    updated_conflicts = (
-        payload.conflicts if payload.conflicts is not None else list(notice.conflicts or [])
-    )
-
-    if payload.approve:
-        # Mark reviewed non-missing, non-conflicting fields Confirmed on human approval
-        for section in updated_structured.values():
-            if not isinstance(section, dict):
-                continue
-            for item in section.values():
-                if isinstance(item, dict) and item.get("value") is not None and item.get("status") not in ("Missing", "Conflicting"):
-                    item["status"] = "Confirmed"
+    # Validate & synchronize BEFORE mutating ORM state
+    (
+        resolved_title,
+        resolved_company,
+        resolved_role,
+        resolved_opp_type,
+        resolved_deadline,
+        updated_structured,
+        updated_conflicts,
+    ) = _sync_review_structured_data(notice, payload)
 
     missing_fields, ambiguous_fields = summarize_field_gaps(updated_structured)
     next_version = notice.current_version + 1
     now = datetime.now(timezone.utc)
 
     try:
-        if payload.title:
-            notice.title = payload.title.strip()[:255]
-        if payload.company_name is not None:
-            notice.company_name = payload.company_name.strip()[:255] or None
-        if payload.role_title is not None:
-            notice.role_title = payload.role_title.strip()[:255] or None
-        if payload.opportunity_type is not None:
-            norm_type = payload.opportunity_type.strip().upper().replace("-", "_")
-            if norm_type not in VALID_OPPORTUNITY_TYPES:
-                raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                    detail="opportunity_type must be ON_CAMPUS, POOL_CAMPUS, OFF_CAMPUS, or UNKNOWN.",
-                )
-            notice.opportunity_type = norm_type
-            opp_sec = updated_structured.setdefault("opportunity", {})
-            if isinstance(opp_sec, dict):
-                existing_ot = opp_sec.get("opportunity_type")
-                if isinstance(existing_ot, dict):
-                    existing_ot["value"] = norm_type
-                    existing_ot["status"] = "Confirmed" if payload.approve else "Unverified"
-                else:
-                    opp_sec["opportunity_type"] = {
-                        "value": norm_type,
-                        "source_text": "Reviewed and confirmed by Placement Officer.",
-                        "page": None,
-                        "paragraph": None,
-                        "confidence": 1.0,
-                        "status": "Confirmed" if payload.approve else "Unverified",
-                    }
-        else:
-            # Keep column synced if caller edited structured_data.opportunity.opportunity_type
-            sd_ot = ((updated_structured.get("opportunity") or {}).get("opportunity_type") or {})
-            if isinstance(sd_ot, dict) and sd_ot.get("value"):
-                cand_ot = str(sd_ot["value"]).strip().upper().replace("-", "_")
-                if cand_ot in VALID_OPPORTUNITY_TYPES:
-                    notice.opportunity_type = cand_ot
-        if payload.deadline_iso is not None:
-            notice.deadline_iso = payload.deadline_iso.strip()[:64] or None
+        notice.title = resolved_title
+        notice.company_name = resolved_company
+        notice.role_title = resolved_role
+        notice.opportunity_type = resolved_opp_type
+        notice.deadline_iso = resolved_deadline
         notice.structured_data = updated_structured
         notice.conflicts = updated_conflicts
         notice.missing_fields = missing_fields
@@ -701,6 +1108,7 @@ def review_and_approve_notice(
         db.refresh(notice)
     except SQLAlchemyError:
         db.rollback()
+        db.expire(notice)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Could not save notice review updates.",
@@ -745,15 +1153,22 @@ def evaluate_notice_endpoint(
         )
         return res
 
-    ev = persist_notice_evaluation(
-        db,
-        notice=notice,
-        profile=profile,
-        user_id=auth.user_id,
-        institution_id=auth.institution_id,
-    )
-    db.commit()
-    db.refresh(ev)
+    try:
+        ev = persist_notice_evaluation(
+            db,
+            notice=notice,
+            profile=profile,
+            user_id=auth.user_id,
+            institution_id=auth.institution_id,
+        )
+        db.commit()
+        db.refresh(ev)
+    except SQLAlchemyError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Could not persist eligibility evaluation.",
+        ) from None
     return _serialize_evaluation(ev) or {}
 
 
@@ -774,15 +1189,22 @@ def generate_notice_tasks_endpoint(
 
     user_evals = [e for e in (notice.evaluations or []) if e.user_id == auth.user_id]
     latest_eval = user_evals[0] if user_evals else None
-    created = generate_action_plan_for_notice(
-        db,
-        notice=notice,
-        evaluation=latest_eval,
-        scope_key=auth.profile_key,
-        user_id=auth.user_id,
-        institution_id=auth.institution_id,
-    )
-    db.commit()
+    try:
+        created = generate_action_plan_for_notice(
+            db,
+            notice=notice,
+            evaluation=latest_eval,
+            scope_key=auth.profile_key,
+            user_id=auth.user_id,
+            institution_id=auth.institution_id,
+        )
+        db.commit()
+    except SQLAlchemyError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Could not generate action-plan tasks.",
+        ) from None
     return {
         "created_count": len(created),
         "tasks": [_serialize_task(t) for t in created],
@@ -953,8 +1375,14 @@ def create_or_update_application_memory(
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     """Create or update an application owned by the authenticated user without creating duplicates."""
-    company = payload.company.strip()
-    role = payload.role.strip()
+    company = normalize_application_text(payload.company)
+    role = normalize_application_text(payload.role)
+    if not company or len(role) < 2:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Company and role must not be blank.",
+        )
+
     notice_pk: Optional[int] = None
     if payload.notice_id:
         n = db.query(PlacementNoticeRecord).filter(PlacementNoticeRecord.notice_id == payload.notice_id).first()
@@ -962,67 +1390,103 @@ def create_or_update_application_memory(
             _assert_notice_readable(n, auth)
             notice_pk = n.id
 
-    existing = (
-        db.query(ApplicationRecord)
-        .filter(
-            ApplicationRecord.user_id == auth.user_id,
-            ApplicationRecord.institution_id == auth.institution_id,
-            func.lower(ApplicationRecord.company) == company.lower(),
-            func.lower(ApplicationRecord.role) == role.lower(),
-        )
-        .first()
-    )
-    now = datetime.now(timezone.utc)
-    if existing is not None:
-        existing.status = payload.status.value
+    existing: Optional[ApplicationRecord] = None
+    with acquire_application_lock(auth.user_id, auth.institution_id):
         if notice_pk is not None:
-            existing.notice_id = notice_pk
-        if payload.application_url is not None:
-            existing.application_url = payload.application_url.strip() or None
-        if payload.deadline is not None:
-            existing.deadline = payload.deadline.strip() or None
-        if payload.interview_rounds is not None:
-            existing.interview_rounds = payload.interview_rounds
-        if payload.round_dates is not None:
-            existing.round_dates = payload.round_dates
-        if payload.notes is not None:
-            existing.notes = payload.notes.strip() or None
-        if payload.status == ApplicationStatus.APPLIED and existing.application_date is None:
-            existing.application_date = now
-        existing.updated_at = now
-        app_rec = existing
-        created = False
-    else:
-        app_rec = ApplicationRecord(
-            user_id=auth.user_id,
-            institution_id=auth.institution_id,
-            company=company,
-            role=role,
-            status=payload.status.value,
-            notice_id=notice_pk,
-            application_url=payload.application_url.strip() if payload.application_url else None,
-            application_date=now if payload.status == ApplicationStatus.APPLIED else None,
-            deadline=payload.deadline.strip() if payload.deadline else None,
-            interview_rounds=payload.interview_rounds,
-            round_dates=payload.round_dates,
-            notes=payload.notes.strip() if payload.notes else None,
-        )
-        db.add(app_rec)
-        db.flush()
-        created = True
+            existing = (
+                db.query(ApplicationRecord)
+                .filter(
+                    ApplicationRecord.user_id == auth.user_id,
+                    ApplicationRecord.institution_id == auth.institution_id,
+                    ApplicationRecord.notice_id == notice_pk,
+                )
+                .first()
+            )
+        if existing is None:
+            existing = (
+                db.query(ApplicationRecord)
+                .filter(
+                    ApplicationRecord.user_id == auth.user_id,
+                    ApplicationRecord.institution_id == auth.institution_id,
+                    func.lower(ApplicationRecord.company) == company.lower(),
+                    func.lower(ApplicationRecord.role) == role.lower(),
+                )
+                .first()
+            )
 
-    db.add(
-        ApplicationStatusEventRecord(
-            application_pk=app_rec.id,
-            actor_user_id=auth.user_id,
-            status=payload.status.value,
-            notes=payload.notes.strip() if payload.notes else ("Application created" if created else "Status updated"),
-            source="user",
-            created_at=now,
-        )
-    )
-    db.commit()
-    db.refresh(app_rec)
+        if existing is not None:
+            transition_err = validate_application_status_transition(
+                existing.status,
+                payload.status.value,
+            )
+            if transition_err is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=transition_err,
+                )
+
+        now = datetime.now(timezone.utc)
+        try:
+            if existing is not None:
+                existing.status = payload.status.value
+                if notice_pk is not None:
+                    existing.notice_id = notice_pk
+                if payload.application_url is not None:
+                    existing.application_url = payload.application_url.strip() or None
+                if payload.deadline is not None:
+                    existing.deadline = payload.deadline.strip() or None
+                if payload.interview_rounds is not None:
+                    existing.interview_rounds = payload.interview_rounds
+                if payload.round_dates is not None:
+                    existing.round_dates = payload.round_dates
+                if payload.notes is not None:
+                    existing.notes = payload.notes.strip() or None
+                if payload.status == ApplicationStatus.APPLIED and existing.application_date is None:
+                    existing.application_date = now
+                existing.updated_at = now
+                app_rec = existing
+                created = False
+            else:
+                app_rec = ApplicationRecord(
+                    user_id=auth.user_id,
+                    institution_id=auth.institution_id,
+                    company=company,
+                    role=role,
+                    status=payload.status.value,
+                    notice_id=notice_pk,
+                    application_url=payload.application_url.strip() if payload.application_url else None,
+                    application_date=now if payload.status == ApplicationStatus.APPLIED else None,
+                    deadline=payload.deadline.strip() if payload.deadline else None,
+                    interview_rounds=payload.interview_rounds,
+                    round_dates=payload.round_dates,
+                    notes=payload.notes.strip() if payload.notes else None,
+                )
+                db.add(app_rec)
+                db.flush()
+                created = True
+
+            db.add(
+                ApplicationStatusEventRecord(
+                    application_pk=app_rec.id,
+                    actor_user_id=auth.user_id,
+                    status=payload.status.value,
+                    notes=payload.notes.strip() if payload.notes else ("Application created" if created else "Status updated"),
+                    source="user",
+                    created_at=now,
+                )
+            )
+            db.commit()
+            db.refresh(app_rec)
+        except SQLAlchemyError:
+            db.rollback()
+            if existing is not None:
+                db.expire(existing)
+            logger.exception("Database error while persisting application record.")
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Could not persist application update.",
+            ) from None
+
     events = (
         db.query(ApplicationStatusEventRecord)
         .filter(ApplicationStatusEventRecord.application_pk == app_rec.id)
@@ -1050,37 +1514,57 @@ def append_application_status_event(
         resource_label="application",
     )
 
-    now = datetime.now(timezone.utc)
-    app_rec.status = payload.status.value
-    if payload.status == ApplicationStatus.APPLIED and app_rec.application_date is None:
-        app_rec.application_date = now
-    if payload.round_name:
-        rounds = list(app_rec.interview_rounds or [])
-        if payload.round_name not in rounds:
-            rounds.append(payload.round_name)
-        app_rec.interview_rounds = rounds
-        if payload.round_date:
-            rd = dict(app_rec.round_dates or {})
-            rd[payload.round_name] = payload.round_date
-            app_rec.round_dates = rd
-    if payload.notes:
-        app_rec.notes = payload.notes.strip()
-    app_rec.updated_at = now
-
-    db.add(
-        ApplicationStatusEventRecord(
-            application_pk=app_rec.id,
-            actor_user_id=auth.user_id,
-            status=payload.status.value,
-            round_name=payload.round_name.strip() if payload.round_name else None,
-            round_date=payload.round_date.strip() if payload.round_date else None,
-            notes=payload.notes.strip() if payload.notes else None,
-            source="user",
-            created_at=now,
-        )
+    transition_err = validate_application_status_transition(
+        app_rec.status,
+        payload.status.value,
     )
-    db.commit()
-    db.refresh(app_rec)
+    if transition_err is not None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=transition_err,
+        )
+
+    now = datetime.now(timezone.utc)
+    try:
+        app_rec.status = payload.status.value
+        if payload.status == ApplicationStatus.APPLIED and app_rec.application_date is None:
+            app_rec.application_date = now
+        if payload.round_name:
+            rounds = list(app_rec.interview_rounds or [])
+            if payload.round_name not in rounds:
+                rounds.append(payload.round_name)
+            app_rec.interview_rounds = rounds
+            if payload.round_date:
+                rd = dict(app_rec.round_dates or {})
+                rd[payload.round_name] = payload.round_date
+                app_rec.round_dates = rd
+        if payload.notes:
+            app_rec.notes = payload.notes.strip()
+        app_rec.updated_at = now
+
+        db.add(
+            ApplicationStatusEventRecord(
+                application_pk=app_rec.id,
+                actor_user_id=auth.user_id,
+                status=payload.status.value,
+                round_name=payload.round_name.strip() if payload.round_name else None,
+                round_date=payload.round_date.strip() if payload.round_date else None,
+                notes=payload.notes.strip() if payload.notes else None,
+                source="user",
+                created_at=now,
+            )
+        )
+        db.commit()
+        db.refresh(app_rec)
+    except SQLAlchemyError:
+        db.rollback()
+        db.expire(app_rec)
+        logger.exception("Database error while appending application status event.")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Could not append application status event.",
+        ) from None
+
     events = (
         db.query(ApplicationStatusEventRecord)
         .filter(ApplicationStatusEventRecord.application_pk == app_rec.id)

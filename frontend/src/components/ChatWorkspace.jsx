@@ -3,6 +3,7 @@ import {
   deleteConversation,
   fetchConversation,
   fetchStudentProfile,
+  isAbortError,
   listConversations,
   saveStudentProfile,
   sendChatMessage,
@@ -132,6 +133,7 @@ export default function ChatWorkspace() {
   const [maxIterations, setMaxIterations] = useState(6);
   const [sending, setSending] = useState(false);
   const [loadingConv, setLoadingConv] = useState(false);
+  const [deletingConvId, setDeletingConvId] = useState(null);
   const [chatError, setChatError] = useState("");
   const [saveToast, setSaveToast] = useState("");
 
@@ -150,37 +152,55 @@ export default function ChatWorkspace() {
   const [profileError, setProfileError] = useState("");
 
   const messagesEndRef = useRef(null);
+  const convAbortRef = useRef(null);
 
-  const refreshConversations = useCallback(async () => {
+  const refreshConversations = useCallback(async ({ signal } = {}) => {
     try {
-      const list = await listConversations(25);
+      const list = await listConversations(25, { signal });
+      if (signal?.aborted) return;
       setConversations(Array.isArray(list) ? list : []);
-    } catch {
+    } catch (err) {
+      if (isAbortError(err)) return;
       // Non-blocking sidebar error; chat remains usable
     }
   }, []);
 
   useEffect(() => {
-    refreshConversations();
+    const mountController = new AbortController();
+    refreshConversations({ signal: mountController.signal });
     try {
       const savedConvId = window.localStorage.getItem(ACTIVE_CONV_STORAGE_KEY);
       if (savedConvId) {
+        if (convAbortRef.current) convAbortRef.current.abort();
+        const convController = new AbortController();
+        convAbortRef.current = convController;
         setLoadingConv(true);
-        fetchConversation(savedConvId)
+        fetchConversation(savedConvId, { signal: convController.signal })
           .then((detail) => {
+            if (convAbortRef.current !== convController) return;
             setActiveConversationId(detail.conversation_id);
             setMessages(Array.isArray(detail.messages) ? detail.messages : []);
           })
-          .catch(() => {
-            window.localStorage.removeItem(ACTIVE_CONV_STORAGE_KEY);
+          .catch((err) => {
+            if (isAbortError(err)) return;
+            try {
+              window.localStorage.removeItem(ACTIVE_CONV_STORAGE_KEY);
+            } catch {
+              // ignore storage errors
+            }
           })
-          .finally(() => setLoadingConv(false));
+          .finally(() => {
+            if (convAbortRef.current === convController) {
+              setLoadingConv(false);
+            }
+          });
       }
     } catch {
       // Ignore storage access restrictions
     }
-    fetchStudentProfile()
+    fetchStudentProfile({ signal: mountController.signal })
       .then((saved) => {
+        if (mountController.signal.aborted) return;
         if (saved) {
           setProfile({
             full_name: saved.full_name || "",
@@ -198,6 +218,10 @@ export default function ChatWorkspace() {
         }
       })
       .catch(() => {});
+    return () => {
+      mountController.abort();
+      if (convAbortRef.current) convAbortRef.current.abort();
+    };
   }, [refreshConversations]);
 
   useEffect(() => {
@@ -289,10 +313,16 @@ export default function ChatWorkspace() {
   }
 
   async function handleOpenConversation(conversationId) {
+    if (convAbortRef.current) convAbortRef.current.abort();
+    const controller = new AbortController();
+    convAbortRef.current = controller;
     setLoadingConv(true);
     setChatError("");
     try {
-      const detail = await fetchConversation(conversationId);
+      const detail = await fetchConversation(conversationId, {
+        signal: controller.signal,
+      });
+      if (convAbortRef.current !== controller) return;
       setActiveConversationId(detail.conversation_id);
       try {
         window.localStorage.setItem(ACTIVE_CONV_STORAGE_KEY, detail.conversation_id);
@@ -301,17 +331,23 @@ export default function ChatWorkspace() {
       }
       setMessages(Array.isArray(detail.messages) ? detail.messages : []);
     } catch (err) {
+      if (isAbortError(err) || convAbortRef.current !== controller) return;
       setChatError(err.message);
     } finally {
-      setLoadingConv(false);
+      if (convAbortRef.current === controller) {
+        setLoadingConv(false);
+      }
     }
   }
 
   async function handleDeleteConversation(conversationId, event) {
     event?.stopPropagation();
+    if (deletingConvId === conversationId) return;
+    setDeletingConvId(conversationId);
     try {
       await deleteConversation(conversationId);
       if (activeConversationId === conversationId) {
+        if (convAbortRef.current) convAbortRef.current.abort();
         setActiveConversationId(null);
         setMessages([]);
         try {
@@ -323,10 +359,14 @@ export default function ChatWorkspace() {
       await refreshConversations();
     } catch (err) {
       setChatError(err.message);
+    } finally {
+      setDeletingConvId(null);
     }
   }
 
   function handleNewConversation() {
+    if (convAbortRef.current) convAbortRef.current.abort();
+    setLoadingConv(false);
     setActiveConversationId(null);
     setMessages([]);
     setChatError("");
@@ -439,7 +479,7 @@ export default function ChatWorkspace() {
   return (
     <div className="grid gap-6 lg:grid-cols-[310px_1fr]">
       {/* Sidebar: Conversations + Student Profile */}
-      <aside className="flex flex-col gap-5">
+      <aside className="flex min-w-0 flex-col gap-5">
         <div className="rounded-2xl border border-slate-800 bg-[#101a2d] p-4 shadow-xl">
           <div className="flex items-center justify-between gap-2">
             <h2 className="text-xs font-bold uppercase tracking-[0.18em] text-indigo-400">
@@ -462,40 +502,40 @@ export default function ChatWorkspace() {
             ) : (
               conversations.map((conv) => {
                 const isActive = conv.conversation_id === activeConversationId;
+                const isDeleting = deletingConvId === conv.conversation_id;
                 return (
                   <div
                     key={conv.conversation_id}
-                    onClick={() => handleOpenConversation(conv.conversation_id)}
-                    role="button"
-                    tabIndex={0}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") {
-                        handleOpenConversation(conv.conversation_id);
-                      }
-                    }}
-                    className={`group flex cursor-pointer items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left transition ${
+                    className={`group flex items-center justify-between gap-2 rounded-lg border px-2 py-1.5 transition ${
                       isActive
                         ? "border-indigo-500 bg-indigo-500/15 text-white"
                         : "border-slate-800 bg-[#0a1221] text-slate-300 hover:border-slate-700"
                     }`}
                   >
-                    <div className="min-w-0">
+                    <button
+                      type="button"
+                      onClick={() => handleOpenConversation(conv.conversation_id)}
+                      aria-current={isActive ? "true" : undefined}
+                      className="min-w-0 flex-1 rounded px-1 py-0.5 text-left"
+                    >
                       <p className="truncate text-xs font-semibold">
                         {conv.title}
                       </p>
                       <p className="mt-0.5 text-[10px] text-slate-500">
                         {conv.message_count} messages
                       </p>
-                    </div>
+                    </button>
                     <button
                       type="button"
+                      disabled={isDeleting}
+                      aria-label={`Delete conversation ${conv.title}`}
                       title="Delete conversation"
                       onClick={(e) =>
                         handleDeleteConversation(conv.conversation_id, e)
                       }
-                      className="rounded px-1.5 py-0.5 text-xs text-slate-500 opacity-70 transition hover:bg-red-500/15 hover:text-red-300 group-hover:opacity-100"
+                      className="shrink-0 rounded px-1.5 py-0.5 text-xs text-slate-500 opacity-70 transition hover:bg-red-500/15 hover:text-red-300 group-hover:opacity-100 disabled:opacity-40"
                     >
-                      ✕
+                      {isDeleting ? "…" : "✕"}
                     </button>
                   </div>
                 );
@@ -564,10 +604,14 @@ export default function ChatWorkspace() {
             <form onSubmit={handleSaveProfile} className="mt-3 space-y-2.5">
               <div className="grid grid-cols-2 gap-2">
                 <div>
-                  <label className="mb-1 block text-[11px] text-slate-400">
+                  <label
+                    htmlFor="chat-prof-cgpa"
+                    className="mb-1 block text-[11px] text-slate-400"
+                  >
                     CGPA (0–10)
                   </label>
                   <input
+                    id="chat-prof-cgpa"
                     type="number"
                     step="0.01"
                     min="0"
@@ -581,10 +625,14 @@ export default function ChatWorkspace() {
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-[11px] text-slate-400">
+                  <label
+                    htmlFor="chat-prof-backlogs"
+                    className="mb-1 block text-[11px] text-slate-400"
+                  >
                     Active backlogs
                   </label>
                   <input
+                    id="chat-prof-backlogs"
                     type="number"
                     step="1"
                     min="0"
@@ -601,10 +649,14 @@ export default function ChatWorkspace() {
               </div>
 
               <div>
-                <label className="mb-1 block text-[11px] text-slate-400">
+                <label
+                  htmlFor="chat-prof-branch"
+                  className="mb-1 block text-[11px] text-slate-400"
+                >
                   Branch (e.g., EE, CSE, ECE)
                 </label>
                 <input
+                  id="chat-prof-branch"
                   type="text"
                   value={profile.branch}
                   onChange={(e) =>
@@ -617,10 +669,14 @@ export default function ChatWorkspace() {
 
               <div className="grid grid-cols-2 gap-2">
                 <div>
-                  <label className="mb-1 block text-[11px] text-slate-400">
+                  <label
+                    htmlFor="chat-prof-degree"
+                    className="mb-1 block text-[11px] text-slate-400"
+                  >
                     Degree
                   </label>
                   <input
+                    id="chat-prof-degree"
                     type="text"
                     value={profile.degree}
                     onChange={(e) =>
@@ -631,10 +687,14 @@ export default function ChatWorkspace() {
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-[11px] text-slate-400">
+                  <label
+                    htmlFor="chat-prof-grad-year"
+                    className="mb-1 block text-[11px] text-slate-400"
+                  >
                     Grad year
                   </label>
                   <input
+                    id="chat-prof-grad-year"
                     type="number"
                     min="2020"
                     max="2035"
@@ -680,7 +740,7 @@ export default function ChatWorkspace() {
       </aside>
 
       {/* Main Conversational Chat Panel */}
-      <section className="flex min-h-[680px] flex-col rounded-2xl border border-slate-800 bg-[#101a2d] shadow-xl">
+      <section className="flex min-h-[520px] min-w-0 flex-col rounded-2xl border border-slate-800 bg-[#101a2d] shadow-xl lg:min-h-[680px]">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 px-5 py-4">
           <div>
             <p className="text-[11px] font-bold uppercase tracking-[0.2em] text-indigo-400">
@@ -957,6 +1017,7 @@ export default function ChatWorkspace() {
           <div className="flex items-end gap-3">
             <textarea
               rows={2}
+              aria-label="Message PlacementPilot AI Assistant"
               value={input}
               onChange={(e) => setInput(e.target.value)}
               onKeyDown={handleKeyDown}

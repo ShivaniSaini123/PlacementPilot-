@@ -1,12 +1,9 @@
-import { useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { ShieldAlert } from "lucide-react";
-import AuthScreens from "./components/AuthScreens.jsx";
 import BrandLogo from "./components/BrandLogo.jsx";
-import OfficerPortal from "./components/OfficerPortal.jsx";
 import { useRouter } from "./hooks/useRouter.js";
 import { useTheme } from "./hooks/useTheme.js";
 import LandingPage from "./pages/LandingPage.jsx";
-import StudentPortal from "./pages/StudentPortal.jsx";
 import {
   clearAuthSession,
   fetchCurrentUser,
@@ -14,23 +11,30 @@ import {
   refreshAuthSession,
   setSessionExpiredHandler,
 } from "./services/agentApi.js";
+import {
+  PUBLIC_AUTH_ROUTES,
+  defaultDashboardForRole,
+  isOfficerRole,
+  isProtectedRoute,
+  shouldBlockForBootstrap,
+} from "./utils/routeHelpers.js";
 
-const PUBLIC_AUTH_ROUTES = {
-  "/login": "login",
-  "/officer-demo": "officer_demo",
-  "/signup": "register",
-  "/register": "register",
-  "/officer-invite": "invite",
-  "/forgot-password": "forgot",
-  "/reset-password": "forgot",
-};
+const AuthScreens = lazy(() => import("./components/AuthScreens.jsx"));
+const OfficerPortal = lazy(() => import("./components/OfficerPortal.jsx"));
+const StudentPortal = lazy(() => import("./pages/StudentPortal.jsx"));
 
-function isOfficerRole(role) {
-  return role === "PLACEMENT_OFFICER" || role === "INSTITUTION_ADMIN";
-}
-
-function defaultDashboardForRole(role) {
-  return isOfficerRole(role) ? "/officer/dashboard" : "/student/dashboard";
+function RouteFallback({ message = "Loading workspace..." }) {
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      className="flex min-h-screen flex-col items-center justify-center gap-3 bg-slate-50 text-sm text-slate-600 dark:bg-slate-950 dark:text-slate-400"
+    >
+      <BrandLogo />
+      <div className="h-5 w-5 animate-spin rounded-full border-2 border-indigo-500 border-t-transparent" />
+      <p className="text-xs font-medium">{message}</p>
+    </div>
+  );
 }
 
 export default function App() {
@@ -123,13 +127,8 @@ export default function App() {
     }
   }, [bootstrapping, isAuthenticated, officer, pathname, role, navigate]);
 
-  if (bootstrapping) {
-    return (
-      <div className="flex min-h-screen flex-col items-center justify-center gap-3 bg-slate-50 text-sm text-slate-600 dark:bg-slate-950 dark:text-slate-400">
-        <BrandLogo />
-        <p className="text-xs font-medium">Loading PlacementPilot...</p>
-      </div>
-    );
+  if (shouldBlockForBootstrap(pathname, bootstrapping)) {
+    return <RouteFallback message="Loading PlacementPilot..." />;
   }
 
   // Unauthenticated routes: "/" -> Public Landing Page, auth paths -> AuthScreens
@@ -137,14 +136,16 @@ export default function App() {
     const authMode = PUBLIC_AUTH_ROUTES[pathname];
     if (authMode) {
       return (
-        <AuthScreens
-          initialMode={authMode}
-          onAuthenticated={handleAuthenticated}
-          sessionMessage={sessionMessage}
-          onNavigate={navigate}
-          isDark={isDark}
-          onToggleTheme={toggleTheme}
-        />
+        <Suspense fallback={<RouteFallback message="Loading sign in..." />}>
+          <AuthScreens
+            initialMode={authMode}
+            onAuthenticated={handleAuthenticated}
+            sessionMessage={sessionMessage}
+            onNavigate={navigate}
+            isDark={isDark}
+            onToggleTheme={toggleTheme}
+          />
+        </Suspense>
       );
     }
 
@@ -188,7 +189,24 @@ export default function App() {
   if (officer) {
     return (
       <div key={accountKey}>
-        <OfficerPortal
+        <Suspense fallback={<RouteFallback message="Loading Officer Portal..." />}>
+          <OfficerPortal
+            authIdentity={authIdentity}
+            pathname={pathname}
+            onNavigate={navigate}
+            onLogout={handleLogout}
+            isDark={isDark}
+            onToggleTheme={toggleTheme}
+          />
+        </Suspense>
+      </div>
+    );
+  }
+
+  return (
+    <div key={accountKey}>
+      <Suspense fallback={<RouteFallback message="Loading Student Portal..." />}>
+        <StudentPortal
           authIdentity={authIdentity}
           pathname={pathname}
           onNavigate={navigate}
@@ -196,20 +214,7 @@ export default function App() {
           isDark={isDark}
           onToggleTheme={toggleTheme}
         />
-      </div>
-    );
-  }
-
-  return (
-    <div key={accountKey}>
-      <StudentPortal
-        authIdentity={authIdentity}
-        pathname={pathname}
-        onNavigate={navigate}
-        onLogout={handleLogout}
-        isDark={isDark}
-        onToggleTheme={toggleTheme}
-      />
+      </Suspense>
     </div>
   );
 }

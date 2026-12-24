@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   appendApplicationEvent,
   createOrUpdateApplication,
@@ -7,6 +7,7 @@ import {
   fetchDiscoveredOpportunities,
   fetchJobSearchHistory,
   fetchUnifiedOpportunities,
+  isAbortError,
 } from "../services/agentApi.js";
 import JobCard from "./JobCard.jsx";
 
@@ -205,31 +206,31 @@ function UnifiedOpportunityCard({
 
         {/* Structured Eligibility Metadata Grid */}
         <div className="mt-3 grid grid-cols-2 gap-x-3 gap-y-1.5 rounded-xl border border-slate-800/90 bg-[#0d1627] p-2.5 text-[11px]">
-          <div>
+          <div className="min-w-0 break-words">
             <span className="text-slate-500">Grad Year: </span>
             <span className="font-medium text-slate-200">
               {item.graduation_year_display || "Not specified"}
             </span>
           </div>
-          <div>
+          <div className="min-w-0 break-words">
             <span className="text-slate-500">Min CGPA/CPI: </span>
             <span className="font-medium text-slate-200">
               {item.min_cgpa_display || "Not disclosed"}
             </span>
           </div>
-          <div className="col-span-2">
+          <div className="col-span-2 min-w-0 break-words">
             <span className="text-slate-500">Branches: </span>
             <span className="font-medium text-slate-200">
               {item.eligible_branches_display || "Unknown / Not verified"}
             </span>
           </div>
-          <div>
+          <div className="min-w-0 break-words">
             <span className="text-slate-500">Backlogs: </span>
             <span className="font-medium text-slate-200">
               {item.active_backlogs_display || "Not disclosed"}
             </span>
           </div>
-          <div>
+          <div className="min-w-0 break-words">
             <span className="text-slate-500">Deadline: </span>
             <span
               className={`font-medium ${
@@ -406,51 +407,91 @@ export default function OpportunitiesHub() {
   // Side-by-side comparison tray
   const [compareItems, setCompareItems] = useState([]);
 
+  // Debounce free-text and numeric filters to avoid firing requests on every keystroke
+  const [debouncedFilters, setDebouncedFilters] = useState({
+    keyword: "",
+    location: "",
+    branchFilter: "",
+    minStipend: "",
+    minCtcLpa: "",
+  });
+  const abortRef = useRef(null);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedFilters({
+        keyword,
+        location,
+        branchFilter,
+        minStipend,
+        minCtcLpa,
+      });
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [keyword, location, branchFilter, minStipend, minCtcLpa]);
+
   const loadData = useCallback(async () => {
+    if (abortRef.current) {
+      abortRef.current.abort();
+    }
+    const controller = new AbortController();
+    abortRef.current = controller;
     setLoading(true);
     setError("");
     try {
       if (activeTab === "history") {
-        const res = await fetchJobSearchHistory({
-          keyword,
-          location,
-          page,
-          page_size: 15,
-        });
+        const res = await fetchJobSearchHistory(
+          {
+            keyword: debouncedFilters.keyword,
+            location: debouncedFilters.location,
+            page,
+            page_size: 15,
+          },
+          { signal: controller.signal }
+        );
+        if (abortRef.current !== controller) return;
         setItems(res.items || []);
         setTotal(res.total || 0);
         setTotalPages(res.total_pages || 1);
       } else if (selectedSearchId) {
-        const res = await fetchDiscoveredOpportunities({
-          search_id: selectedSearchId,
-          keyword,
-          location,
-          work_mode: workMode,
-          role_type: roleType,
-          min_stipend_inr: minStipend || undefined,
-          page,
-          page_size: 12,
-        });
+        const res = await fetchDiscoveredOpportunities(
+          {
+            search_id: selectedSearchId,
+            keyword: debouncedFilters.keyword,
+            location: debouncedFilters.location,
+            work_mode: workMode,
+            role_type: roleType,
+            min_stipend_inr: debouncedFilters.minStipend || undefined,
+            page,
+            page_size: 12,
+          },
+          { signal: controller.signal }
+        );
+        if (abortRef.current !== controller) return;
         setItems(res.items || []);
         setTotal(res.total || 0);
         setTotalPages(res.total_pages || 1);
       } else {
-        const res = await fetchUnifiedOpportunities({
-          feed: activeTab,
-          opportunity_type: oppTypeFilter || undefined,
-          eligibility: eligibilityFilter || undefined,
-          keyword: keyword || undefined,
-          branch: branchFilter || undefined,
-          graduation_year: gradYearFilter || undefined,
-          work_mode: workMode || undefined,
-          role_type: roleType || undefined,
-          compensation_type: compType || undefined,
-          min_stipend_inr: minStipend || undefined,
-          min_ctc_lpa: minCtcLpa || undefined,
-          location: location || undefined,
-          page,
-          page_size: 18,
-        });
+        const res = await fetchUnifiedOpportunities(
+          {
+            feed: activeTab,
+            opportunity_type: oppTypeFilter || undefined,
+            eligibility: eligibilityFilter || undefined,
+            keyword: debouncedFilters.keyword || undefined,
+            branch: debouncedFilters.branchFilter || undefined,
+            graduation_year: gradYearFilter || undefined,
+            work_mode: workMode || undefined,
+            role_type: roleType || undefined,
+            compensation_type: compType || undefined,
+            min_stipend_inr: debouncedFilters.minStipend || undefined,
+            min_ctc_lpa: debouncedFilters.minCtcLpa || undefined,
+            location: debouncedFilters.location || undefined,
+            page,
+            page_size: 18,
+          },
+          { signal: controller.signal }
+        );
+        if (abortRef.current !== controller) return;
         setItems(res.items || []);
         setCounts(res.counts || {});
         setExcludedNotEligible(res.excluded_not_eligible_count || 0);
@@ -460,29 +501,31 @@ export default function OpportunitiesHub() {
         setTotalPages(res.total_pages || 1);
       }
     } catch (err) {
+      if (isAbortError(err) || abortRef.current !== controller) return;
       setError(err.message || "Could not load opportunities from PostgreSQL.");
     } finally {
-      setLoading(false);
+      if (abortRef.current === controller) {
+        setLoading(false);
+      }
     }
   }, [
     activeTab,
     selectedSearchId,
     oppTypeFilter,
     eligibilityFilter,
-    keyword,
-    branchFilter,
+    debouncedFilters,
     gradYearFilter,
     workMode,
     roleType,
     compType,
-    minStipend,
-    minCtcLpa,
-    location,
     page,
   ]);
 
   useEffect(() => {
     loadData();
+    return () => {
+      if (abortRef.current) abortRef.current.abort();
+    };
   }, [loadData]);
 
   function switchTab(nextTab) {
@@ -505,6 +548,13 @@ export default function OpportunitiesHub() {
     setMinStipend("");
     setMinCtcLpa("");
     setLocation("");
+    setDebouncedFilters({
+      keyword: "",
+      location: "",
+      branchFilter: "",
+      minStipend: "",
+      minCtcLpa: "",
+    });
     setSelectedSearchId("");
     setPage(1);
   }
@@ -956,9 +1006,17 @@ export default function OpportunitiesHub() {
       {error && (
         <div
           role="alert"
-          className="rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-3 text-xs text-red-300"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-3 text-xs text-red-300"
         >
-          {error}
+          <span>{error}</span>
+          <button
+            type="button"
+            disabled={loading}
+            onClick={loadData}
+            className="shrink-0 rounded-lg border border-red-400/40 bg-red-500/15 px-3 py-1 text-[11px] font-bold text-red-100 transition hover:bg-red-500/25 disabled:opacity-50"
+          >
+            {loading ? "Retrying..." : "Retry"}
+          </button>
         </div>
       )}
 
