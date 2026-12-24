@@ -731,3 +731,298 @@ def test_two_column_pdf_and_multiline_label_value_extraction() -> None:
             assert fld["paragraph"] is not None
             assert fld["confidence"] > 0.0
             assert fld["status"] in ("Unverified", "Ambiguous", "Conflicting")
+
+
+def test_reliance_notice_full_extraction_and_salary_range_no_conflict() -> None:
+    reliance_text = (
+        "Reliance Industries Limited || Hiring for Graduate Engineer Trainee (GET) || "
+        "B.Tech ME, EE & Civil || 2027 passing out batch\n\n"
+        "Dear Students,\n\n"
+        "Training and Placement Cell are pleased to inform you that Reliance Industries Limited is "
+        "offering Graduate Engineer Trainee (GET) for 2027 passing batch students. The registration "
+        "link is attached along with the Job Description (JD). Complete the Link by 23rd October 2026, before 11:30 PM.\n\n"
+        "Company\nName:\nReliance Industries Limited (RIL)\n"
+        "Official\nWebsite : www.ril.com\n"
+        "Registration\nLink-\nhttps://tinyurl.com/bddj63f9\n"
+        "Registration\nLink last\nDate:\n23rd Oct 2026 before 11:30 PM\n"
+        "Batch : 2027 Batch\n\n"
+        "\fProfile- Graduate Engineer Trainee (GET)\n"
+        "Package: 5 LPA to 8 LPA\n"
+        "Courses\nEligible\nB.Tech- Mechanical, Electrical & Civil 2027 Batch\n"
+        "Eligibility\ncriteria:\n"
+        "Minimum 60% across 10th, 12th, and Diploma (if applicable), and in engineering (up to the latest semester) "
+        "with no Active Backlogs and not have a total of more than 3 years of education gap "
+        "(between 10th and 12th, 12th and Diploma (if applicable) and B.Tech, 12th and B.Tech).\n"
+        "Interview\nRounds:\n"
+        "1- Registration\n"
+        "2- Screening by the RIL team\n"
+        "3- Assessment Round- ( All candidates will go through the online assessment (Cognitive Test + Subject Matter). )\n"
+        "4- Additional Details Submission: The shortlisted candidates need to upload some additional details.\n"
+        "5- Interview\n"
+        "6- Offer Acceptance: (Shortlisted candidates can view the letter of intent & share their acceptance.)\n"
+        "Tentative\nJoining Date:\nWill update\n"
+        "Joining\nLocations : Pan India\n\n"
+        "\fWith regards,\nShalini Dixit\nBBD University, Lucknow\nhttps://bbdu.ac.in/\n"
+    )
+    parsed = _parse_text(reliance_text)
+    sd = parsed["structured_data"]
+
+    assert parsed["company_name"] == "Reliance Industries Limited (RIL)"
+    assert parsed["role_title"] == "Graduate Engineer Trainee (GET)"
+    assert sd["opportunity"]["role_titles"]["value"] == ["Graduate Engineer Trainee (GET)"]
+    assert parsed["opportunity_type"] == "ON_CAMPUS"
+    assert sd["opportunity"]["work_location"]["value"] == "Pan India"
+    assert sd["recruitment"]["registration_link"]["value"] == "https://tinyurl.com/bddj63f9"
+    assert sd["company"]["company_website"]["value"] is None
+    assert parsed["deadline_iso"] == "2026-10-23"
+
+    # Salary range must NOT trigger a CTC conflict
+    comp = sd["compensation"]
+    assert comp["annual_ctc_min_lpa"]["value"] == 5.0
+    assert comp["annual_ctc_max_lpa"]["value"] == 8.0
+    assert comp["annual_ctc_lpa"]["value"] == 5.0
+    assert comp["annual_ctc_lpa"]["status"] == "Unverified"
+    assert comp["package_summary"]["value"] == "₹5–8 LPA (Annual CTC)"
+    assert parsed["conflicts"] == []
+
+    # Degrees & branches (no false B.E./M.E. from "be"/"ME")
+    elig = sd["eligibility"]
+    assert elig["degree_requirements"]["value"] == ["B.Tech"]
+    assert set(elig["eligible_branches"]["value"]) == {
+        "Mechanical Engineering",
+        "Electrical Engineering",
+        "Civil Engineering",
+    }
+    assert elig["graduation_year"]["value"] == [2027]
+    assert elig["max_active_backlogs"]["value"] == 0
+    assert elig["min_class_10_percentage"]["value"] == 60.0
+    assert elig["min_class_12_percentage"]["value"] == 60.0
+    assert elig["min_percentage_cutoff"]["value"] == 60.0
+    assert elig["cgpa_cutoff"]["value"] is None
+    assert elig["max_education_gap_years"]["value"] == 3
+
+    # All 6 ordered selection stages
+    assert sd["recruitment"]["selection_rounds"]["value"] == [
+        "Registration",
+        "Screening by the RIL team",
+        "Assessment Round",
+        "Additional Details Submission",
+        "Interview",
+        "Offer Acceptance",
+    ]
+    assert sd["recruitment"]["round_count"]["value"] == 6
+
+
+def test_genuine_ctc_conflict_still_flagged_with_ranges() -> None:
+    p_scalars = _parse_text("Company: AcmeCorp\nPage 1 CTC: 6 LPA\n\nCTC: 10 LPA")
+    assert p_scalars["structured_data"]["compensation"]["annual_ctc_lpa"]["status"] == "Conflicting"
+    assert any(c["field"] == "compensation.annual_ctc_lpa" for c in p_scalars["conflicts"])
+
+    p_ranges = _parse_text("Company: AcmeCorp\nPackage: 5 LPA to 8 LPA\n\nPackage: 10 LPA to 12 LPA")
+    assert p_ranges["structured_data"]["compensation"]["annual_ctc_lpa"]["status"] == "Conflicting"
+    assert any(c["field"] == "compensation.annual_ctc_lpa" for c in p_ranges["conflicts"])
+
+
+def test_hyperpure_readable_text_and_multiple_roles_extraction() -> None:
+    hyperpure_text = (
+        "DIRECTORATE OF PLACEMENT AND COUNSELLING\n"
+        "G.B. PANT UNIVERSITY OF AGRICULTURE AND TECHNOLOGY-PANTNAGAR\n"
+        "PLACEMENT NOTICE\n"
+        "No.DPC 1116 Dated: 29.9.2026\n"
+        "ATTENTION\n"
+        "Passing out 2027 Batches Students.\n"
+        "B.Sc Agriculture.\n"
+        "B.Tech (All Disciplines)\n"
+        "NAME OF ORGANIZATION\n"
+        "M/S Hyperpure by Zomato.\n"
+        "NAME OF THE POST\n"
+        "Associate - Category\n"
+        "Graduate Engineer Trainee\n"
+        "Executive - Quality\n"
+        "CTC\n"
+        "Rs. 5.00 LPA\n"
+        "JOB LOCATION\n"
+        "Pan India, Manesar, Gurugram\n"
+        "APPLY NOW\n"
+        "https://forms.gle/bgtpKVdRRFY4tHKKA\n"
+        "LAST DATE FOR SUBMISSION OF BIODATA\n"
+        "02.10.2026 up to 3PM.\n"
+    )
+    parsed = _parse_text(hyperpure_text)
+    sd = parsed["structured_data"]
+
+    assert parsed["company_name"] == "M/S Hyperpure by Zomato"
+    assert parsed["opportunity_type"] == "ON_CAMPUS"
+    assert sd["opportunity"]["role_titles"]["value"] == [
+        "Associate - Category",
+        "Graduate Engineer Trainee",
+        "Executive - Quality",
+    ]
+    assert (
+        parsed["role_title"]
+        == "Associate - Category, Graduate Engineer Trainee, Executive - Quality"
+    )
+    assert sd["compensation"]["annual_ctc_lpa"]["value"] == 5.0
+    assert sd["compensation"]["annual_ctc_min_lpa"]["value"] is None
+    assert sd["compensation"]["annual_ctc_max_lpa"]["value"] is None
+    assert sd["opportunity"]["work_location"]["value"] == "Pan India, Manesar, Gurugram"
+    assert sd["recruitment"]["registration_link"]["value"] == "https://forms.gle/bgtpKVdRRFY4tHKKA"
+    assert parsed["deadline_iso"] == "2026-10-02"
+    assert sd["eligibility"]["graduation_year"]["value"] == [2027]
+    assert set(sd["eligibility"]["degree_requirements"]["value"]) == {"B.Sc", "B.Tech"}
+    assert sd["eligibility"]["all_engineering_branches"]["value"] is True
+    assert parsed["conflicts"] == []
+
+
+def test_scanned_image_only_pdf_warning_only_no_fabrication() -> None:
+    # Build a 1-page PDF containing only an image (no text layer)
+    doc = fitz.open()
+    page = doc.new_page(width=200, height=200)
+    pix = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 20, 20), 0)
+    pix.clear_with(255)
+    page.insert_image(fitz.Rect(10, 10, 190, 190), pixmap=pix)
+    img_pdf = doc.tobytes()
+    doc.close()
+
+    extracted = extract_pdf_document(
+        img_pdf,
+        filename="hyperpure_scanned.pdf",
+        mime_type="application/pdf",
+        ocr_fn=lambda _png, _pg: "",
+    )
+    assert extracted["is_scanned"] is True
+    assert extracted["ocr_used"] is False
+    assert extracted["raw_text"] == ""
+    assert any(
+        "paste the extracted notice text" in w.lower() and "text-readable pdf" in w.lower()
+        for w in extracted["warnings"]
+    )
+
+    parsed = parse_notice_pages(extracted["pages"], filename="hyperpure_scanned.pdf")
+    assert parsed["company_name"] is None
+    assert parsed["role_title"] is None
+    assert parsed["structured_data"]["compensation"]["annual_ctc_lpa"]["value"] is None
+    assert parsed["structured_data"]["recruitment"]["registration_link"]["value"] is None
+
+
+def test_reliance_pdf_layout_reordered_rounds_and_split_eligibility_paragraph() -> None:
+    """Reproduce PyMuPDF block ordering where 'Interview Rounds:' follows stages with ZWSP
+    and the eligibility sentence splits across consecutive paragraphs."""
+    doc = fitz.open()
+    page = doc.new_page(width=612, height=792)
+    # Top row: split eligibility sentence across two separate vertical blocks
+    page.insert_text(
+        (84, 150),
+        "Eligibility\ncriteria:",
+        fontsize=10,
+    )
+    page.insert_text(
+        (172, 150),
+        "Minimum 60% across 10th, 12th, and Diploma (if applicable), and in",
+        fontsize=10,
+    )
+    page.insert_text(
+        (172, 185),
+        "engineering (up to the latest semester) with no Active Backlogs and",
+        fontsize=10,
+    )
+    # Stages placed above the vertically-lower "Interview\nRounds:" label block
+    # (note: PyMuPDF built-in Helvetica renders \u200b as '·', so use ASCII here and test \u200b separately)
+    page.insert_text((172, 260), "1- Registration", fontsize=10)
+    page.insert_text((172, 285), "2- Screening by the RIL team", fontsize=10)
+    page.insert_text(
+        (172, 310),
+        "3- Assessment Round- (All candidates take the online test.)",
+        fontsize=10,
+    )
+    page.insert_text(
+        (172, 340),
+        "4- Additional Details Submission: Upload details to confirm.",
+        fontsize=10,
+    )
+    page.insert_text((172, 370), "5- Interview", fontsize=10)
+    page.insert_text(
+        (172, 395),
+        "6- Offer Acceptance: (Shortlisted candidates accept LOI.)",
+        fontsize=10,
+    )
+    page.insert_text((84, 430), "Tentative Joining Date: Will update", fontsize=10)
+    page.insert_text((84, 460), "Interview\nRounds:", fontsize=10)
+    page.insert_text((84, 500), "Joining Locations: Pan India", fontsize=10)
+    pdf_bytes = doc.tobytes()
+    doc.close()
+
+    extracted = extract_pdf_document(
+        pdf_bytes,
+        filename="reliance_layout.pdf",
+        mime_type="application/pdf",
+    )
+    parsed = parse_notice_pages(extracted["pages"], filename="reliance_layout.pdf")
+    sd = parsed["structured_data"]
+
+    assert sd["eligibility"]["min_class_10_percentage"]["value"] == 60.0
+    assert sd["eligibility"]["min_class_12_percentage"]["value"] == 60.0
+    assert sd["eligibility"]["min_percentage_cutoff"]["value"] == 60.0
+    assert sd["recruitment"]["selection_rounds"]["value"] == [
+        "Registration",
+        "Screening by the RIL team",
+        "Assessment Round",
+        "Additional Details Submission",
+        "Interview",
+        "Offer Acceptance",
+    ]
+    assert sd["recruitment"]["round_count"]["value"] == 6
+
+
+def test_split_eligibility_does_not_leak_across_distinct_percentage_cutoffs() -> None:
+    parsed = _parse_text("Minimum 60% in 10th and 12th, and\n\n70% in engineering")
+    elig = parsed["structured_data"]["eligibility"]
+    assert elig["min_class_10_percentage"]["value"] == 60.0
+    assert elig["min_class_12_percentage"]["value"] == 60.0
+    assert elig["min_percentage_cutoff"]["value"] == 70.0
+    assert not any(c["field"] == "eligibility.min_percentage_cutoff" for c in parsed["conflicts"])
+
+
+def test_numbered_note_list_without_rounds_heading_does_not_fabricate_stages() -> None:
+    parsed = _parse_text(
+        "Company: SampleOrg\n"
+        "NOTE:\n"
+        "1. Bring college ID card.\n"
+        "2. Contact placement office for queries.\n"
+        "3. Late entries will not be entertained.\n"
+    )
+    rec = parsed["structured_data"]["recruitment"]
+    assert rec["selection_rounds"]["value"] is None
+    assert rec["round_count"]["value"] is None
+
+    # Also confirm zero-width spaces in pasted rounds text are stripped cleanly
+    zw_parsed = _parse_text(
+        "Company: SampleOrg\n"
+        "Interview\u200b Rounds:\n"
+        "1- Registration\u200b\n"
+        "\u200b\n"
+        "2- Interview\u200b\n"
+    )
+    assert zw_parsed["structured_data"]["recruitment"]["selection_rounds"]["value"] == [
+        "Registration",
+        "Interview",
+    ]
+    assert zw_parsed["structured_data"]["recruitment"]["round_count"]["value"] == 2
+
+
+def test_single_newline_wrapped_company_label_preserves_standalone_behavior() -> None:
+    single_nl_wrapped = (
+        "Dear Students,\n"
+        "Company\n"
+        "Name:\n"
+        "Reliance Industries Limited (RIL)\n"
+        "Official\n"
+        "Website : www.ril.com\n"
+    )
+    assert _parse_text(single_nl_wrapped)["company_name"] == "Reliance Industries Limited (RIL)"
+
+    bare_company = "Company\nAcme Corp\nRole: Software Engineer\n"
+    assert _parse_text(bare_company)["company_name"] == "Acme Corp"
+
+    colon_company = "Company:\nAcme Corp\nRole: Software Engineer\n"
+    assert _parse_text(colon_company)["company_name"] == "Acme Corp"

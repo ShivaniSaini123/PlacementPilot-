@@ -56,54 +56,163 @@ def save_uploaded_bytes(data: bytes, extension: str) -> str:
     return storage_key
 
 
-_NUMBERED_SECTION_RE = re.compile(r"^\d+\.\s+\S")
-_KEY_VALUE_LINE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9 /\(\)\-]{1,40}:\s+\S")
+_NUMBERED_SECTION_RE = re.compile(r"^\d+[\.\-\)]\s+\S")
+_BULLET_LINE_RE = re.compile(r"^(?:[•\*\u2022\u25cf\u25e6\-–])\s+\S")
+_KEY_VALUE_LINE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9 /\(\)\-]{1,48}[:\-–\ufffd]\s+\S")
 _KNOWN_STANDALONE_LABEL_RE = re.compile(
     r"^(?:"
-    r"company(?:\s+name)?|organization|recruiter|hiring\s+company|employer|"
+    r"company(?:\s+name)?|name\s+of\s+(?:the\s+)?(?:organization|organisation|company)|organization|organisation|recruiter|hiring\s+company|employer|"
+    r"about\s+(?:the\s+)?company|official\s+website|website|"
     r"role|position|job\s+title|opportunity\s+title|designation|profile|opening|"
+    r"name\s+of\s+(?:the\s+)?posts?|posts?(?:\s+offered)?|"
     r"job\s+category|employment\s+type|job\s+type|internship\s+duration|duration|"
-    r"(?:work|job|posting)\s+location|location|work\s+(?:mode|arrangement)|"
+    r"(?:work|job|posting|joining)\s+locations?|locations?|"
+    r"work\s+(?:mode|arrangement)|"
     r"degree(?:\s+requirements?)?|eligible\s+degrees?|eligible\s+branches?|branches?|"
+    r"courses?\s+eligible|eligibility\s+criteria|attention|"
     r"(?:min(?:imum)?\s+)?(?:cgpa|cpi|gpa)(?:\s+(?:cutoff|cut-off|criteria|requirement|required))?(?:\s*\([^)\n]{1,35}\))?|"
     r"graduation\s+year|(?:eligible\s+)?batch|passing\s+out(?:\s+year)?|year\s+of\s+passing|"
     r"(?:active\s+|historical\s+)?backlogs?|education(?:al)?\s+gap|experience(?:\s+requirements?)?|"
     r"class\s*10(?:\s*/\s*class\s*12)?(?:\s+(?:cutoff|percentage|marks))?|class\s*12(?:\s+(?:cutoff|percentage|marks))?|"
     r"(?:monthly\s+|internship\s+)?stipend|annual\s+ctc(?:\s*/\s*full[- ]?time(?:\s+conversion)?)?|"
     r"ctc|package|compensation|base\s+salary|other\s+benefits|"
-    r"(?:application|registration)\s+deadline|last\s+date(?:\s+to\s+(?:apply|register))?|deadline|"
-    r"registration\s+link|application\s+(?:link|channel|portal)|"
-    r"required\s+documents?|documents?\s+required|selection\s+process|"
+    r"(?:application|registration)\s+deadline|registration\s+link\s+last\s+date|"
+    r"last\s+date\s+(?:to\s+(?:apply|register)|for\s+submission(?:\s+of\s+(?:biodata|bio-data|application|resume))?)|"
+    r"closing\s+date|deadline|"
+    r"registration\s+link|application\s+(?:link|channel|portal)|apply\s+(?:now|link)|"
+    r"required\s+documents?|documents?\s+required|"
+    r"selection\s+(?:process|rounds?)|interview\s+rounds?|hiring\s+process|interviews?\s+date|"
+    r"tentative\s+joining\s+date|gender\s+preference|"
     r"recruitment\s+contact|notice\s+classification|number\s+of\s+openings"
-    r")\s*[:\-–]?$",
+    r")\s*[:\-–\ufffd]?$",
+    re.IGNORECASE,
+)
+_MULTI_LINE_VALUE_LABEL_RE = re.compile(
+    r"^(?:name\s+of\s+(?:the\s+)?posts?|posts?(?:\s+offered)?|"
+    r"interview\s+rounds?|selection\s+(?:process|rounds?)|hiring\s+process|"
+    r"courses?\s+eligible|attention|eligibility\s+criteria|interviews?\s+date)\b",
     re.IGNORECASE,
 )
 
 
+_ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\ufeff]")
+_ROUND_STOP_LABEL_RE = re.compile(
+    r"^(?:tentative\s+joining\s+date|joining\s+locations?|work\s+location|job\s+location|"
+    r"gender\s+preference|official\s+website|company\s+name|registration\s+link|"
+    r"note\s*:|cc\s*:|with\s+regards\b|late\s+responses\b)",
+    re.IGNORECASE,
+)
+
+
+def _strip_zero_width(text: str) -> str:
+    return _ZERO_WIDTH_RE.sub("", text or "")
+
+
 def _is_standalone_label(line: str) -> bool:
-    return bool(_KNOWN_STANDALONE_LABEL_RE.fullmatch((line or "").strip()))
+    return bool(_KNOWN_STANDALONE_LABEL_RE.fullmatch(_strip_zero_width(line).strip()))
 
 
 def _merge_standalone_label_lines(lines: List[str]) -> List[str]:
-    """Pair standalone table-style field labels with their following value line(s)."""
+    """Pair standalone (including multi-line wrapped) table labels with their following value line(s)."""
     merged: List[str] = []
     i = 0
     n = len(lines)
     while i < n:
-        cur = lines[i].strip()
-        if _is_standalone_label(cur) and i + 1 < n:
-            nxt = lines[i + 1].strip()
+        cur = _strip_zero_width(lines[i]).strip()
+        if not cur:
+            i += 1
+            continue
+        label_end = i
+        matched_label: Optional[str] = None
+        has_trailing_delim = bool(re.search(r"[:\-–\ufffd]\s*$", cur))
+        if (
+            not has_trailing_delim
+            and not _KEY_VALUE_LINE_RE.match(cur)
+            and not _NUMBERED_SECTION_RE.match(cur)
+            and not _BULLET_LINE_RE.match(cur)
+        ):
+            # Prefer longest wrapped multi-line label (e.g. "Company\nName:" before bare "Company")
+            for span in (3, 2):
+                if i + span <= n:
+                    candidate = " ".join(
+                        cleaned
+                        for ln in lines[i : i + span]
+                        if (cleaned := _strip_zero_width(ln).strip())
+                    )
+                    if _is_standalone_label(candidate):
+                        matched_label = candidate
+                        label_end = i + span - 1
+                        break
+        if matched_label is None and _is_standalone_label(cur):
+            matched_label = cur
+
+        if matched_label is not None and label_end + 1 == n and label_end > i:
+            merged.append(matched_label)
+            i = label_end + 1
+            continue
+
+        if matched_label is not None and label_end + 1 < n:
+            nxt = _strip_zero_width(lines[label_end + 1]).strip()
+            allow_multi = bool(_MULTI_LINE_VALUE_LABEL_RE.match(matched_label))
             if (
                 nxt
                 and not _is_standalone_label(nxt)
-                and not _NUMBERED_SECTION_RE.match(nxt)
-                and not _KEY_VALUE_LINE_RE.match(nxt)
+                and (allow_multi or not _KEY_VALUE_LINE_RE.match(nxt))
             ):
-                label = cur.rstrip(":-– ").strip()
+                label = matched_label.rstrip(":-–\ufffd ").strip()
                 val_parts = [nxt]
-                j = i + 2
+                j = label_end + 2
+                if allow_multi:
+                    # Keep bulleted/numbered/continuation lines attached until the next standalone label
+                    is_rounds_label = bool(
+                        re.search(r"\b(?:interview\s+rounds?|selection\s+(?:process|rounds?)|hiring\s+process)\b", label, re.IGNORECASE)
+                    )
+                    is_elig_label = bool(re.search(r"\beligibility\s+criteria\b", label, re.IGNORECASE))
+                    is_post_label = bool(re.search(r"\b(?:name\s+of\s+(?:the\s+)?posts?|posts?(?:\s+offered)?)\b", label, re.IGNORECASE))
+                    while j < n:
+                        cont = _strip_zero_width(lines[j]).strip()
+                        if not cont or _is_standalone_label(cont):
+                            break
+                        # Stop before a wrapped 2-line standalone label
+                        if (
+                            j + 1 < n
+                            and not _NUMBERED_SECTION_RE.match(cont)
+                            and not _BULLET_LINE_RE.match(cont)
+                            and _is_standalone_label(f"{cont} {_strip_zero_width(lines[j + 1]).strip()}")
+                        ):
+                            break
+                        if is_post_label and not _BULLET_LINE_RE.match(cont) and not val_parts[-1].endswith(","):
+                            # Stop if we hit a known colon label line (e.g. "CTC: 5 LPA") or long prose;
+                            # do NOT stop on hyphenated role names like "Executive - Quality".
+                            if (":" in cont and _KEY_VALUE_LINE_RE.match(cont)) or len(cont) > 70:
+                                break
+                        if is_rounds_label:
+                            val_parts.append(cont)
+                            j += 1
+                            continue
+                        if is_elig_label:
+                            if _KEY_VALUE_LINE_RE.match(cont):
+                                break
+                            val_parts.append(cont)
+                            j += 1
+                            continue
+                        if (
+                            _BULLET_LINE_RE.match(cont)
+                            or _NUMBERED_SECTION_RE.match(cont)
+                            or val_parts[-1].endswith(",")
+                            or (is_post_label and len(val_parts) < 6 and len(cont) <= 60)
+                        ):
+                            val_parts.append(cont)
+                            j += 1
+                            continue
+                        break
+                    joiner = "\n" if is_rounds_label else (" " if is_elig_label else "\n")
+                    merged.append(f"{label}:\n{joiner.join(val_parts)}" if joiner == "\n" else f"{label}: {' '.join(val_parts)}")
+                    i = j
+                    continue
+
                 while val_parts[-1].endswith(",") and j < n:
-                    cont = lines[j].strip()
+                    cont = _strip_zero_width(lines[j]).strip()
                     if (
                         not cont
                         or _is_standalone_label(cont)
@@ -123,10 +232,11 @@ def _merge_standalone_label_lines(lines: List[str]) -> List[str]:
 
 def _split_paragraphs(text: str) -> List[Dict[str, Any]]:
     """Split page text into clean 1-based paragraph entries."""
-    chunks = [c.strip() for c in re.split(r"\n\s*\n+", text or "") if c.strip()]
-    if len(chunks) <= 1 and "\n" in (text or ""):
+    cleaned_text = _strip_zero_width(text or "")
+    chunks = [c.strip() for c in re.split(r"\n\s*\n+", cleaned_text) if c.strip()]
+    if len(chunks) <= 1 and "\n" in cleaned_text:
         # Preserve line-delimited email/WhatsApp bullet lines and pair standalone table labels
-        lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+        lines = [ln.strip() for ln in cleaned_text.splitlines() if ln.strip()]
         if lines:
             chunks = _merge_standalone_label_lines(lines)
     return [{"index": idx, "text": chunk} for idx, chunk in enumerate(chunks, start=1)]
@@ -140,9 +250,9 @@ def _extract_pdf_page_paragraphs(page: Any, raw_page_text: str) -> List[Dict[str
         return _split_paragraphs(raw_page_text)
 
     text_blocks = [
-        (float(b[0]), float(b[1]), float(b[2]), float(b[3]), str(b[4] or "").strip())
+        (float(b[0]), float(b[1]), float(b[2]), float(b[3]), _strip_zero_width(str(b[4] or "")).strip())
         for b in raw_blocks
-        if len(b) >= 7 and b[6] == 0 and str(b[4] or "").strip()
+        if len(b) >= 7 and b[6] == 0 and _strip_zero_width(str(b[4] or "")).strip()
     ]
     if not text_blocks:
         return _split_paragraphs(raw_page_text)
@@ -150,12 +260,14 @@ def _extract_pdf_page_paragraphs(page: Any, raw_page_text: str) -> List[Dict[str
     # Visual reading order (top-to-bottom bands, then left-to-right)
     text_blocks.sort(key=lambda b: (round(b[1] / 4.0), b[0]))
 
-    # Group horizontally adjacent same-row cells (e.g., split label/value table columns)
+    # Group horizontally adjacent same-row cells (including multi-line cells whose vertical spans overlap)
     rows: List[List[Tuple[float, float, float, float, str]]] = []
     for blk in text_blocks:
         if rows:
             prev = rows[-1][-1]
-            if abs(blk[1] - prev[1]) <= 6.0 and blk[0] > prev[2] - 4.0:
+            same_top = abs(blk[1] - prev[1]) <= 6.0
+            vert_overlap = blk[1] < prev[3] - 1.0 and prev[1] < blk[3] - 1.0
+            if (same_top or vert_overlap) and blk[0] > prev[2] - 4.0:
                 rows[-1].append(blk)
                 continue
         rows.append([blk])
@@ -163,23 +275,30 @@ def _extract_pdf_page_paragraphs(page: Any, raw_page_text: str) -> List[Dict[str
     para_texts: List[str] = []
     for row in rows:
         if len(row) >= 2:
-            left_text = " ".join(ln.strip() for ln in row[0][4].splitlines() if ln.strip())
-            right_text = " ".join(
-                " ".join(ln.strip() for ln in cell[4].splitlines() if ln.strip())
+            left_text = " ".join(ln.strip() for ln in _strip_zero_width(row[0][4]).splitlines() if ln.strip())
+            right_raw_lines = [
+                ln.strip()
                 for cell in row[1:]
-            ).strip()
-            if _is_standalone_label(left_text) and right_text:
-                para_texts.append(f"{left_text.rstrip(':-– ').strip()}: {right_text}")
+                for ln in _strip_zero_width(cell[4]).splitlines()
+                if ln.strip()
+            ]
+            right_text = " ".join(right_raw_lines).strip()
+            if _is_standalone_label(left_text) and right_raw_lines:
+                clean_label = left_text.rstrip(":-–\ufffd ").strip()
+                if _MULTI_LINE_VALUE_LABEL_RE.match(clean_label) and len(right_raw_lines) >= 2:
+                    para_texts.append(f"{clean_label}:\n" + "\n".join(right_raw_lines))
+                else:
+                    para_texts.append(f"{clean_label}: {right_text}")
                 continue
             row_joined = " ".join(
-                " ".join(ln.strip() for ln in cell[4].splitlines() if ln.strip())
+                " ".join(ln.strip() for ln in _strip_zero_width(cell[4]).splitlines() if ln.strip())
                 for cell in row
             ).strip()
             if row_joined:
                 para_texts.append(row_joined)
             continue
 
-        block_text = row[0][4]
+        block_text = _strip_zero_width(row[0][4])
         block_lines = [ln.strip() for ln in block_text.splitlines() if ln.strip()]
         if (
             len(block_lines) >= 2
@@ -189,8 +308,11 @@ def _extract_pdf_page_paragraphs(page: Any, raw_page_text: str) -> List[Dict[str
                 for ln in block_lines[1:]
             )
         ):
-            label = block_lines[0].rstrip(":-– ").strip()
-            para_texts.append(f"{label}: {' '.join(block_lines[1:])}")
+            label = block_lines[0].rstrip(":-–\ufffd ").strip()
+            if _MULTI_LINE_VALUE_LABEL_RE.match(label) and len(block_lines) >= 3:
+                para_texts.append(f"{label}:\n" + "\n".join(block_lines[1:]))
+            else:
+                para_texts.append(f"{label}: {' '.join(block_lines[1:])}")
         else:
             for item in _split_paragraphs(block_text):
                 if item["text"]:
@@ -307,7 +429,8 @@ def extract_pdf_document(
                     used_page_ocr = True
                 else:
                     warnings.append(
-                        f"Page {page_num} appears to be a scanned image and OCR is unavailable; review or paste text manually."
+                        f"Page {page_num} appears to be a scanned image-only PDF without selectable text. "
+                        "OCR is unavailable on this server; please paste the extracted notice text or upload a text-readable PDF."
                     )
 
             page_paragraphs = (
@@ -435,19 +558,23 @@ def _iter_paragraphs(pages: Sequence[Dict[str, Any]]) -> List[Tuple[int, int, st
 
 
 _COMPANY_LINE_RE = re.compile(
-    r"(?:^|\b)(?:company(?:\s+name)?|organization|recruiter|hiring\s+company|employer)\s*[:\-–]\s*([^\n,;]{2,100})",
+    r"(?:^|\b)(?:company(?:\s+name)?|name\s+of\s+(?:the\s+)?(?:organization|organisation|company)|organization|organisation|recruiter|hiring\s+company|employer)\s*[:\-–]\s*([^\n,;]{2,100})",
     re.IGNORECASE,
 )
 _COMPANY_DRIVE_RE = re.compile(
     r"\b([A-Z][A-Za-z0-9&\.\-\s]{1,45}?)\s+(?:campus\s+(?:placement|recruitment|hiring|drive)|placement\s+drive|hiring\s+drive|recruitment\s+notice)\b"
 )
 _WEBSITE_RE = re.compile(r"\b(https?://(?:www\.)?[a-zA-Z0-9\-\.]+\.[a-zA-Z]{2,}(?:/[^\s\)\],]*)?)\b", re.IGNORECASE)
+_SHORTENER_HOST_RE = re.compile(
+    r"^https?://(?:www\.)?(?:tinyurl\.com|bit\.ly|rb\.gy|shorturl\.at|t\.ly|cutt\.ly|forms\.gle)/",
+    re.IGNORECASE,
+)
 _ROLE_LINE_RE = re.compile(
-    r"(?:^|\b)(?:role|position|job\s+title|opportunity\s+title|designation|profile|opening)\s*[:\-–]\s*([^\n]{2,120})",
+    r"(?:^|\b)(?:role|position|job\s+title|opportunity\s+title|designation|profile|opening|name\s+of\s+(?:the\s+)?posts?|posts?(?:\s+offered)?)\s*[:\-–]\s*(.+)",
     re.IGNORECASE,
 )
 _LOCATION_LINE_RE = re.compile(
-    r"(?:^|\b)(?:work\s+location|job\s+location|location|posting\s+location)\s*[:\-–]\s*([^\n]{2,100})",
+    r"(?:^|\b)(?:(?:work|job|posting|joining)\s+locations?|locations?)\s*[:\-–]\s*([^\n]{2,100})",
     re.IGNORECASE,
 )
 _CGPA_PATTERNS = (
@@ -487,7 +614,7 @@ _HIST_BACKLOG_MAX_RE = re.compile(
     re.IGNORECASE,
 )
 _CLASS_10_12_BOTH_RE = re.compile(
-    r"(?:min(?:imum)?\s+)?(\d{2}(?:\.\d{1,2})?)\s*%\s*(?:or\s+above\s+)?(?:in\s+)?(?:(?:class\s*)?10(?:th)?\s*(?:and|&|/|,)\s*(?:class\s*)?12(?:th)?|x\s*(?:and|&|/)\s*xii|throughout)\b",
+    r"(?:min(?:imum)?\s+)?(\d{2}(?:\.\d{1,2})?)\s*%\s*(?:or\s+above\s+)?(?:(?:in|across|for)\s+)?(?:(?:class\s*)?10(?:th)?\s*(?:and|&|/|,)\s*(?:class\s*)?12(?:th)?|x\s*(?:and|&|/)\s*xii|throughout)\b",
     re.IGNORECASE,
 )
 _CLASS_10_RE = re.compile(
@@ -503,11 +630,15 @@ _GAP_ZERO_RE = re.compile(
     re.IGNORECASE,
 )
 _GAP_MAX_RE = re.compile(
-    r"\b(?:max(?:imum)?|up\s*to|at\s+most|<=)\s*(\d+)\s*years?\s*(?:of\s+)?(?:education(?:al)?|academic|study)?\s*gap\b|\b(?:education(?:al)?|academic)\s+gap\s*[:\-–]\s*(?:max(?:imum)?\s+)?(\d+)\s*years?\b",
+    r"\b(?:max(?:imum)?|up\s*to|at\s+most|<=|not\s+(?:have\s+)?(?:a\s+total\s+of\s+)?more\s+than|no\s+more\s+than)\s*(\d+)\s*years?\s*(?:of\s+)?(?:education(?:al)?|academic|study)?\s*gap\b|\b(?:education(?:al)?|academic)\s+gap\s*[:\-–]\s*(?:max(?:imum)?\s+)?(\d+)\s*years?\b",
     re.IGNORECASE,
 )
 _DEGREE_PCT_RE = re.compile(
-    r"(?:min(?:imum)?\s+)?(\d{2}(?:\.\d{1,2})?)\s*%\s*(?:or\s+above\s+)?(?:in\s+)?(?:graduation|b\.?\s*tech|b\.?\s*e\.?|m\.?\s*tech|degree|aggregate\s+in\s+degree)|(?:graduation|degree|b\.?\s*tech)\s*(?:percentage|aggregate|marks)\s*(?:>=|>|:|-|–|of)?\s*(\d{2}(?:\.\d{1,2})?)\s*%",
+    r"(?:min(?:imum)?\s+)?(\d{2}(?:\.\d{1,2})?)\s*%\s*(?:or\s+above\s+)?(?:in\s+)?(?:graduation|b\.?\s*tech|b\.?\s*e\.?|m\.?\s*tech|degree|engineering|aggregate\s+in\s+degree)|(?:graduation|degree|b\.?\s*tech|engineering)\s*(?:percentage|aggregate|marks)\s*(?:>=|>|:|-|–|of)?\s*(\d{2}(?:\.\d{1,2})?)\s*%",
+    re.IGNORECASE,
+)
+_ACROSS_DEGREE_CUE_RE = re.compile(
+    r"\b(?:and\s+(?:in\s+)?|,\s*(?:and\s+)?(?:in\s+)?)(?:engineering|graduation|b\.?\s*tech|b\.?\s*e\.|degree)\b",
     re.IGNORECASE,
 )
 
@@ -525,8 +656,9 @@ _ON_CAMPUS_RE = re.compile(
     r"(?<!off[- ])(?<!off\s)(?<!pool[- ])(?<!pool\s)(?<!pooled\s)\bcampus\s+(?:placement|recruitment|hiring)\s+drive\b|"
     r"\bvisiting\s+(?:our\s+)?campus\b|"
     r"\bcollege[- ]specific\s+campus\s+drive\b|"
-    r"\btraining\s*(?:and|&)\s*placement\s+cell\b|"
-    r"\bcampus\s+placement\s+notice\b)",
+    r"\btraining\s*(?:and|&)\s*placement(?:\s+(?:cell|office|department))?\b|"
+    r"\bdirectorate\s+of\s+placement(?:\s+(?:and|&)\s+counselling)?\b|"
+    r"\b(?:campus\s+)?placement\s+notice\b)",
     re.IGNORECASE,
 )
 _OPPORTUNITY_TYPE_UNCERTAINTY_RE = re.compile(
@@ -536,9 +668,9 @@ _OPPORTUNITY_TYPE_UNCERTAINTY_RE = re.compile(
 VALID_OPPORTUNITY_TYPES = frozenset({"ON_CAMPUS", "POOL_CAMPUS", "OFF_CAMPUS", "UNKNOWN"})
 _DEGREE_TOKENS = (
     ("B.Tech", re.compile(r"\bb\.?\s*tech\b", re.IGNORECASE)),
-    ("B.E.", re.compile(r"\bb\.?\s*e\.?\b", re.IGNORECASE)),
+    ("B.E.", re.compile(r"(?:(?i:\bb\.\s*e\.?(?=\s|,|&|/|$|\)))|(?-i:\bBE\b))")),
     ("M.Tech", re.compile(r"\bm\.?\s*tech\b", re.IGNORECASE)),
-    ("M.E.", re.compile(r"\bm\.?\s*e\.?\b", re.IGNORECASE)),
+    ("M.E.", re.compile(r"(?i:\bm\.\s*e\.?(?=\s|,|&|/|$|\)))")),
     ("MCA", re.compile(r"\bmca\b", re.IGNORECASE)),
     ("BCA", re.compile(r"\bbca\b", re.IGNORECASE)),
     ("B.Sc", re.compile(r"\bb\.?\s*sc\b", re.IGNORECASE)),
@@ -546,16 +678,20 @@ _DEGREE_TOKENS = (
     ("MBA", re.compile(r"\bmba\b", re.IGNORECASE)),
     ("Dual Degree", re.compile(r"\bdual\s+degree\b", re.IGNORECASE)),
 )
+_BRANCH_CONTEXT_RE = re.compile(
+    r"\b(?:branch(?:es)?|courses?\s+eligible|eligible|b\.?\s*tech|b\.?\s*e\.|hiring|disciplines?|streams?|speciali[sz]ations?)\b",
+    re.IGNORECASE,
+)
 _BRANCH_TOKENS: Tuple[Tuple[str, re.Pattern], ...] = (
     ("Computer Science", re.compile(r"\b(?:cse|cs&e|computer\s+science(?:\s+and\s+engineering)?|computer\s+engineering)\b", re.IGNORECASE)),
     ("Information Technology", re.compile(r"\b(?:information\s+technology|information\s+science|ise)\b", re.IGNORECASE)),
     ("Information Technology", re.compile(r"\bIT\b(?!\s+(?:IS|WAS|WILL|HAS|HAD|SHOULD|MUST|CAN|COULD|MAY|MIGHT|WOULD|ARE|WERE|BE|SEEMS|APPEARS|CONTAINS|INCLUDES|REQUIRES|DOES|DO)\b)")),
     ("Electronics and Communication", re.compile(r"\b(?:ece|electronics\s*(?:and|&)\s*communication(?:\s+engineering)?)\b", re.IGNORECASE)),
-    ("Electrical Engineering", re.compile(r"\b(?:electrical\s+engineering|\bee\b)\b", re.IGNORECASE)),
     ("Electrical and Electronics Engineering", re.compile(r"\b(?:eee|electrical\s*(?:and|&)\s*electronics(?:\s+engineering)?)\b", re.IGNORECASE)),
+    ("Electrical Engineering", re.compile(r"\b(?:electrical\s+engineering|electrical(?=\s*(?:,|&|/|\band\b|engineering|\d{4}|\bstudents?\b|\bbranch|\bbatch|$))|\bee\b)(?!\s*(?:and|&)\s*electronics)", re.IGNORECASE)),
     ("Electronics and Instrumentation", re.compile(r"\b(?:eie|electronics\s*(?:and|&)\s*instrumentation)\b", re.IGNORECASE)),
-    ("Mechanical Engineering", re.compile(r"\b(?:mechanical\s+engineering|\bmech\b)\b", re.IGNORECASE)),
-    ("Civil Engineering", re.compile(r"\b(?:civil\s+engineering)\b", re.IGNORECASE)),
+    ("Mechanical Engineering", re.compile(r"\b(?:mechanical\s+engineering|mechanical|\bmech\b)\b", re.IGNORECASE)),
+    ("Civil Engineering", re.compile(r"\b(?:civil\s+engineering|civil)\b", re.IGNORECASE)),
     ("Chemical Engineering", re.compile(r"\b(?:chemical\s+engineering)\b", re.IGNORECASE)),
     ("Mathematics and Computing", re.compile(r"\b(?:mathematics\s*(?:and|&)\s*computing|\bmnc\b)\b", re.IGNORECASE)),
     ("Artificial Intelligence and Data Science", re.compile(r"\b(?:ai\s*/\s*ml|aiml|artificial\s+intelligence|data\s+science)\b", re.IGNORECASE)),
@@ -564,12 +700,13 @@ _BRANCH_TOKENS: Tuple[Tuple[str, re.Pattern], ...] = (
     ("Biotechnology", re.compile(r"\b(?:biotech(?:nology)?)\b", re.IGNORECASE)),
     ("Industrial Engineering", re.compile(r"\b(?:industrial\s+engineering)\b", re.IGNORECASE)),
 )
+_BRANCH_SHORT_ME_RE = re.compile(r"\bME\b")
 _EXCLUDED_BRANCH_LINE_RE = re.compile(
     r"\b(?:except|excluding|not\s+eligible|ineligible|other\s+than)\b([^\n\.]{1,120})",
     re.IGNORECASE,
 )
 _ALL_ENG_RE = re.compile(
-    r"\b(all\s+(?:b\.?\s*tech\s+)?(?:engineering\s+)?branches|open\s+to\s+all\s+branches|any\s+engineering\s+branch)\b",
+    r"\b(all\s+(?:b\.?\s*tech\s+)?(?:engineering\s+)?(?:branches|disciplines)|open\s+to\s+all\s+(?:branches|disciplines)|any\s+engineering\s+(?:branch|discipline)|b\.?\s*tech\s*\(\s*all\s+(?:branches|disciplines)\s*\))",
     re.IGNORECASE,
 )
 _CIRCUITAL_RE = re.compile(r"\b(circuital\s+branches?|circuit\s+branches?|circuital\s+only)\b", re.IGNORECASE)
@@ -603,6 +740,13 @@ _BONUS_PREFIX_RE = re.compile(
     r"\b(?:bonus|esops?|variable|relocation|signing|joining)\b",
     re.IGNORECASE,
 )
+_CTC_RANGE_RE = re.compile(
+    r"(?:(?:annual\s+|total\s+)?(?:ctc|package|compensation)[^\n\d₹]{0,25})?"
+    r"(?:₹|rs\.?\s*|inr\s*)?(\d+(?:\.\d+)?)\s*(lpa|lakhs?(?:\s*per\s+annum|\s*p\.?a\.?)?)?"
+    r"\s*(?:to|[-–—])\s*"
+    r"(?:₹|rs\.?\s*|inr\s*)?(\d+(?:\.\d+)?)\s*(lpa|lakhs?(?:\s*per\s+annum|\s*p\.?a\.?)?)",
+    re.IGNORECASE,
+)
 _CTC_LPA_RE = re.compile(
     r"(?:ctc|package|compensation|annual\s+ctc|total\s+ctc)[^\n\d₹]{0,25}(?:₹|rs\.?\s*|inr\s*)?(\d+(?:\.\d+)?)\s*(?:lpa|lakhs?(?:\s*per\s+annum|\s*p\.?a\.?)?)",
     re.IGNORECASE,
@@ -626,7 +770,7 @@ _DURATION_RE = re.compile(
 
 # Recruitment & Deadlines
 _DEADLINE_LINE_RE = re.compile(
-    r"\b(?:last\s+date(?:\s+to\s+(?:apply|register))?|application\s+deadline|registration\s+deadline|deadline|apply\s+by|register\s+by|closes?\s+on)\s*[:\-–]?\s*([^\n]{3,90})",
+    r"\b(?:last\s+date\s+for\s+submission(?:\s+of\s+(?:biodata|bio-data|application|resume))?|registration\s+link\s+last\s+date|last\s+date(?:\s+to\s+(?:apply|register))?|application\s+deadline|registration\s+deadline|closing\s+date(?:\s+i\.?e\.?)?|deadline|apply\s+by|register\s+by|closes?\s+on)\s*[:\-–]?\s*([^\n]{3,90})",
     re.IGNORECASE,
 )
 _DATE_FORMATS = (
@@ -652,9 +796,16 @@ _DATE_CANDIDATE_RE = re.compile(
     re.IGNORECASE,
 )
 _REG_LINK_LINE_RE = re.compile(
-    r"(?:register|registration|apply|application\s+(?:link|form|portal)|form\s+link)\s*[:\-–]?\s*(https?://[^\s\)\],]+)",
+    r"(?:registration\s+link|register\s+link|registration|register|apply\s+now|apply\s+link|apply|application\s+(?:link|form|portal)|form\s+link)\s*[:\-–\ufffd]?\s*(https?://[^\s\)\],]+)",
     re.IGNORECASE,
 )
+_ROUNDS_HEADING_RE = re.compile(
+    r"\b(?:interview\s+rounds?|selection\s+rounds?|selection\s+process|hiring\s+process|recruitment\s+process)\s*[:\-–]?",
+    re.IGNORECASE,
+)
+_NUMBERED_STAGE_LINE_RE = re.compile(r"^\s*\d{1,2}\s*[-–.)]\s*(.+)$")
+_INLINE_STAGE_SPLIT_RE = re.compile(r"(?:^|\s)\d{1,2}\s*[-–.)]\s+")
+_UNIVERSITY_HOST_RE = re.compile(r"\.ac\.in\b|\.edu(?:\.in)?\b", re.IGNORECASE)
 _ROUND_PATTERNS = (
     ("Resume Shortlisting", re.compile(r"\bresume\s+shortlist(?:ing)?\b", re.IGNORECASE)),
     ("Online Assessment / Coding Test", re.compile(r"\b(online\s+(?:assessment|test|coding\s+test|coding\s+assessment)|coding\s+(?:round|test|assessment)|\boa\b|aptitude\s+test|hackerrank|codility)\b", re.IGNORECASE)),
@@ -741,6 +892,152 @@ def _extract_stipend_candidates(text: str) -> List[int]:
     return found
 
 
+def _clean_role_item(raw: str) -> str:
+    cleaned = re.sub(r"^[•\*\u2022\u25cf\u25e6\-–\s]+", "", (raw or "").strip())
+    cleaned = cleaned.strip(" .;,")
+    cleaned = re.sub(r"\s*[–—]\s*", " - ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    return cleaned[:120]
+
+
+def _parse_role_titles_list(raw_text: str) -> List[str]:
+    """Extract one or more distinct job role titles from single-line or bulleted notice values."""
+    text = (raw_text or "").strip()
+    if not text:
+        return []
+    # Split on explicit bullet characters or newlines first
+    if "\n" in text or re.search(r"[•\u2022\u25cf\u25e6]", text):
+        parts = re.split(r"[\n•\u2022\u25cf\u25e6;]+", text)
+    elif ";" in text:
+        parts = text.split(";")
+    else:
+        parts = [text]
+
+    roles: List[str] = []
+    seen = set()
+    for part in parts:
+        item = _clean_role_item(part)
+        if not item:
+            continue
+        key = item.lower()
+        if key not in seen:
+            roles.append(item)
+            seen.add(key)
+    return roles
+
+
+def _clean_stage_title(raw_line: str) -> str:
+    """Extract a clean selection-round title while stripping trailing prose descriptions."""
+    stage = _strip_zero_width(raw_line or "").strip()
+    stage = re.sub(r"^\d{1,2}\s*[-–.)]\s*", "", stage)
+    # Strip trailing parenthetical prose like "( All candidates will go through... )"
+    stage = re.sub(r"\s*[-–:]?\s*\(.*$", "", stage).strip()
+    # Strip trailing colon explanation like "Additional Details Submission: The shortlisted..."
+    if ":" in stage:
+        head, tail = stage.split(":", 1)
+        if head.strip() and len(tail.strip()) > 0:
+            stage = head.strip()
+    stage = stage.strip(" .:-–,")
+    stage = re.sub(r"\s+", " ", stage)
+    return stage[:100]
+
+
+def _extract_page_numbered_stages(
+    page_paragraphs: Sequence[Tuple[int, int, str]],
+) -> Tuple[List[str], Optional[Tuple[int, int, str]]]:
+    """Fallback: extract sequential 1, 2, 3... stages on a page that has a rounds heading anywhere on it."""
+    if not page_paragraphs:
+        return [], None
+    joined_page = re.sub(
+        r"\s+",
+        " ",
+        " ".join(_strip_zero_width(text) for _, _, text in page_paragraphs),
+    )
+    if not _ROUNDS_HEADING_RE.search(joined_page):
+        return [], None
+
+    best_stages: List[str] = []
+    best_src: Optional[Tuple[int, int, str]] = None
+    cur_stages: List[str] = []
+    cur_seen: set = set()
+    cur_src: Optional[Tuple[int, int, str]] = None
+    last_num = 0
+
+    def _commit_run() -> None:
+        nonlocal best_stages, best_src, cur_stages, cur_seen, cur_src, last_num
+        if len(cur_stages) >= 2 and len(cur_stages) > len(best_stages):
+            best_stages = list(cur_stages)
+            best_src = cur_src
+        cur_stages = []
+        cur_seen = set()
+        cur_src = None
+        last_num = 0
+
+    for page_num, para_idx, text in page_paragraphs:
+        for raw_ln in _strip_zero_width(text).splitlines():
+            ln = raw_ln.strip()
+            if not ln:
+                continue
+            if cur_stages and _ROUND_STOP_LABEL_RE.match(ln):
+                _commit_run()
+                continue
+            m = re.match(r"^(\d{1,2})\s*[-–.)]\s*(.+)$", ln)
+            if m:
+                num = int(m.group(1))
+                title = _clean_stage_title(m.group(2))
+                if not title or len(title) < 2:
+                    continue
+                if num == 1 and not cur_stages:
+                    cur_stages = [title]
+                    cur_seen = {title.lower()}
+                    cur_src = (page_num, para_idx, text)
+                    last_num = 1
+                elif cur_stages and num == last_num + 1:
+                    key = title.lower()
+                    if key not in cur_seen:
+                        cur_stages.append(title)
+                        cur_seen.add(key)
+                    last_num = num
+                elif num == 1 and cur_stages:
+                    _commit_run()
+                    cur_stages = [title]
+                    cur_seen = {title.lower()}
+                    cur_src = (page_num, para_idx, text)
+                    last_num = 1
+    _commit_run()
+    return best_stages, best_src
+
+
+def _extract_numbered_stages(text: str) -> List[str]:
+    """Extract ordered numbered stages from a selection/interview rounds section."""
+    if not text:
+        return []
+    # Remove heading prefix if present on the same paragraph
+    body = _ROUNDS_HEADING_RE.sub("", text, count=1).strip()
+    if not body:
+        return []
+    stages: List[str] = []
+    for ln in body.splitlines():
+        m = _NUMBERED_STAGE_LINE_RE.match(ln.strip())
+        if m:
+            title = _clean_stage_title(m.group(1))
+            if title and len(title) >= 2:
+                stages.append(title)
+    if len(stages) >= 2:
+        return stages
+    # Fallback for inline single-line sequences: "1- Registration 2- Screening ..."
+    if len(re.findall(r"(?:^|\s)\d{1,2}\s*[-–.)]\s+[A-Za-z]", body)) >= 2:
+        parts = _INLINE_STAGE_SPLIT_RE.split(body)
+        inline_stages: List[str] = []
+        for p in parts:
+            t = _clean_stage_title(p)
+            if t and len(t) >= 2:
+                inline_stages.append(t)
+        if len(inline_stages) >= 2:
+            return inline_stages
+    return stages
+
+
 def parse_notice_pages(
     pages: Sequence[Dict[str, Any]],
     *,
@@ -753,7 +1050,7 @@ def parse_notice_pages(
     # Track multiple distinct observations for conflict-sensitive fields
     cgpa_hits: List[Tuple[float, int, int, str]] = []
     deadline_hits: List[Tuple[str, Optional[str], int, int, str]] = []
-    ctc_hits: List[Tuple[float, int, int, str]] = []
+    ctc_obs_hits: List[Tuple[Tuple[float, float], int, int, str]] = []
     stipend_hits: List[Tuple[int, int, int, str]] = []
     base_hits: List[Tuple[float, int, int, str]] = []
 
@@ -762,6 +1059,7 @@ def parse_notice_pages(
     company_description = _missing_field()
 
     role_title = _missing_field()
+    role_titles_list: List[str] = []
     job_category = _missing_field()
     job_description = _missing_field()
     employment_type = _missing_field()
@@ -789,12 +1087,45 @@ def parse_notice_pages(
     duration_field = _missing_field()
     reg_link = _missing_field()
     found_rounds: Dict[str, Tuple[int, int, str]] = {}
+    numbered_stages_ordered: List[str] = []
+    numbered_stages_src: Optional[Tuple[int, int, str]] = None
+    in_rounds_section = False
     found_docs: Dict[str, Tuple[int, int, str]] = {}
     assessment_field = _missing_field()
     interview_field = _missing_field()
 
-    for page_num, para_idx, text in paragraphs:
+    for p_idx, (page_num, para_idx, text) in enumerate(paragraphs):
         lower = text.lower()
+
+        # Track whether we are inside a multi-paragraph numbered Interview/Selection Rounds section
+        if _ROUNDS_HEADING_RE.search(text):
+            in_rounds_section = True
+            extracted_stages = _extract_numbered_stages(text)
+            if extracted_stages and not numbered_stages_ordered:
+                numbered_stages_ordered = extracted_stages
+                numbered_stages_src = (page_num, para_idx, text)
+        elif in_rounds_section:
+            if _is_standalone_label(text.splitlines()[0].strip()) or (
+                _KEY_VALUE_LINE_RE.match(text)
+                and not _NUMBERED_STAGE_LINE_RE.match(text.strip())
+                and not re.match(r"^(?:assessment|interview|registration|additional|offer|screening)\b", lower)
+            ):
+                in_rounds_section = False
+            else:
+                first_ln = text.strip().splitlines()[0] if text.strip() else ""
+                m_stage = _NUMBERED_STAGE_LINE_RE.match(first_ln)
+                if m_stage:
+                    st_title = _clean_stage_title(m_stage.group(1))
+                    if st_title and st_title.lower() not in {s.lower() for s in numbered_stages_ordered}:
+                        numbered_stages_ordered.append(st_title)
+                        if numbered_stages_src is None:
+                            numbered_stages_src = (page_num, para_idx, text)
+                    for extra_ln in text.strip().splitlines()[1:]:
+                        m_ex = _NUMBERED_STAGE_LINE_RE.match(extra_ln.strip())
+                        if m_ex:
+                            ex_title = _clean_stage_title(m_ex.group(1))
+                            if ex_title and ex_title.lower() not in {s.lower() for s in numbered_stages_ordered}:
+                                numbered_stages_ordered.append(ex_title)
 
         # Company name
         if company_name["status"] == "Missing":
@@ -821,15 +1152,29 @@ def parse_notice_pages(
                     )
 
         # Website vs registration link
+        reg_match = _REG_LINK_LINE_RE.search(text)
+        if reg_match and reg_link["status"] == "Missing":
+            reg_url = reg_match.group(1).rstrip(".,;)")
+            if not _UNIVERSITY_HOST_RE.search(reg_url):
+                reg_link = _field(reg_url, source_text=text, page=page_num, paragraph=para_idx, confidence=0.92, status="Unverified")
+
         for wm in _WEBSITE_RE.finditer(text):
             url = wm.group(1).rstrip(".,;)")
-            is_reg = bool(
+            if reg_link["status"] != "Missing" and url == reg_link["value"]:
+                continue
+            is_university = bool(_UNIVERSITY_HOST_RE.search(url))
+            is_shortener = bool(_SHORTENER_HOST_RE.search(url))
+            has_reg_context = bool(
+                re.search(r"\b(?:register|registration|apply\s+now|apply\s+link|application\s+(?:link|form|portal)|form\s+link)\b", lower)
+            )
+            is_reg = (not is_university) and bool(
                 re.search(r"(forms\.gle|docs\.google\.com/forms|register|apply|careers|job|portal|superset|unstop)", url, re.IGNORECASE)
-                or _REG_LINK_LINE_RE.search(text)
+                or (is_shortener and has_reg_context)
+                or (is_shortener and not re.search(r"\bofficial\s+website\b", lower))
             )
             if is_reg and reg_link["status"] == "Missing":
                 reg_link = _field(url, source_text=text, page=page_num, paragraph=para_idx, confidence=0.9, status="Unverified")
-            elif not is_reg and company_website["status"] == "Missing":
+            elif not is_reg and not is_shortener and not is_university and company_website["status"] == "Missing":
                 company_website = _field(url, source_text=text, page=page_num, paragraph=para_idx, confidence=0.82, status="Unverified")
 
         if company_description["status"] == "Missing" and re.search(r"\b(about\s+(?:the\s+)?company|company\s+overview|is\s+a\s+leading)\b", text, re.IGNORECASE):
@@ -839,8 +1184,11 @@ def parse_notice_pages(
         if role_title["status"] == "Missing":
             rm = _ROLE_LINE_RE.search(text)
             if rm:
-                val = rm.group(1).strip(" .:-")
-                role_title = _field(val, source_text=text, page=page_num, paragraph=para_idx, confidence=0.9, status="Unverified")
+                parsed_roles = _parse_role_titles_list(text[rm.start(1) :])
+                if parsed_roles:
+                    role_titles_list = parsed_roles
+                    joined_roles = ", ".join(parsed_roles)[:255]
+                    role_title = _field(joined_roles, source_text=text, page=page_num, paragraph=para_idx, confidence=0.9, status="Unverified")
 
         if employment_type["status"] == "Missing":
             if re.search(r"\b(6[- ]month\s+intern|summer\s+intern|internship\s*\+\s*ppo|intern\s*\+\s*fte|internship)\b", text, re.IGNORECASE):
@@ -889,6 +1237,12 @@ def parse_notice_pages(
         for b_label, b_pat in _BRANCH_TOKENS:
             if b_pat.search(positive_text) and b_label not in found_branches:
                 found_branches[b_label] = (page_num, para_idx, text)
+        if (
+            _BRANCH_SHORT_ME_RE.search(positive_text)
+            and _BRANCH_CONTEXT_RE.search(positive_text)
+            and "Mechanical Engineering" not in found_branches
+        ):
+            found_branches["Mechanical Engineering"] = (page_num, para_idx, text)
 
         # Opportunity source classification (strictly evidence-based; never default to ON_CAMPUS)
         if not _OPPORTUNITY_TYPE_UNCERTAINTY_RE.search(text):
@@ -972,7 +1326,7 @@ def parse_notice_pages(
                 if raw_b is not None:
                     backlog_hits.append((int(raw_b), page_num, para_idx, text))
 
-        # Class 10 & Class 12 percentage cutoffs
+        # Class 10 & Class 12 percentage cutoffs (+ across ... engineering aggregate)
         both_m = _CLASS_10_12_BOTH_RE.search(text)
         if both_m:
             try:
@@ -980,6 +1334,31 @@ def parse_notice_pages(
                 if 35.0 <= pct_val <= 100.0:
                     class_10_hits.append((pct_val, page_num, para_idx, text))
                     class_12_hits.append((pct_val, page_num, para_idx, text))
+                    if _ACROSS_DEGREE_CUE_RE.search(text[both_m.end() :]):
+                        degree_pct_hits.append((pct_val, page_num, para_idx, text))
+                    elif not re.search(r"[.!?]\s*$", text.strip()):
+                        cont_parts: List[str] = []
+                        for nxt_page, _, nxt_text in paragraphs[p_idx + 1 : p_idx + 3]:
+                            if nxt_page != page_num:
+                                break
+                            nt = _strip_zero_width(nxt_text).strip()
+                            if not nt or _is_standalone_label(nt) or _KEY_VALUE_LINE_RE.match(nt):
+                                break
+                            cont_parts.append(nt)
+                        if cont_parts:
+                            continuation = f"{text[both_m.end() :]} " + " ".join(cont_parts)
+                            m_cue = _ACROSS_DEGREE_CUE_RE.search(continuation)
+                            if m_cue:
+                                before_cue = continuation[: m_cue.start()]
+                                has_other_cutoff = bool(
+                                    re.search(r"\b\d{2,3}(?:\.\d+)?\s*%|\bcgpa\b", before_cue, re.IGNORECASE)
+                                )
+                                crosses_sentence = bool(
+                                    re.search(r"(?<!\bB)(?<!\bM)\.\s+[A-Z]", before_cue)
+                                )
+                                if not has_other_cutoff and not crosses_sentence:
+                                    evidence_snippet = f"{text} {' '.join(cont_parts)}"[:240]
+                                    degree_pct_hits.append((pct_val, page_num, para_idx, evidence_snippet))
             except ValueError:
                 pass
         else:
@@ -1037,14 +1416,33 @@ def parse_notice_pages(
                 pass
 
         seen_ctc_spans: List[Tuple[int, int]] = []
+        # First detect explicit CTC/package ranges (e.g. "5 LPA to 8 LPA", "5–8 LPA")
+        for rng_m in _CTC_RANGE_RE.finditer(text):
+            span = (rng_m.start(), rng_m.end())
+            if any(not (span[1] <= bs[0] or span[0] >= bs[1]) for bs in base_spans):
+                continue
+            prefix_window = text[max(0, rng_m.start() - 25) : rng_m.start()]
+            if _BONUS_PREFIX_RE.search(prefix_window):
+                continue
+            try:
+                lo_val = float(rng_m.group(1))
+                hi_val = float(rng_m.group(3))
+                if 1.0 <= lo_val <= 200.0 and 1.0 <= hi_val <= 200.0 and lo_val < hi_val:
+                    ctc_obs_hits.append(((lo_val, hi_val), page_num, para_idx, text))
+                    seen_ctc_spans.append(span)
+            except ValueError:
+                pass
+
         for ctc_m in _CTC_LPA_RE.finditer(text):
             span = (ctc_m.start(), ctc_m.end())
             if any(not (span[1] <= bs[0] or span[0] >= bs[1]) for bs in base_spans):
                 continue
+            if any(not (span[1] <= cs[0] or span[0] >= cs[1]) for cs in seen_ctc_spans):
+                continue
             try:
                 ctc_val = float(ctc_m.group(1))
                 if 1.0 <= ctc_val <= 200.0:
-                    ctc_hits.append((ctc_val, page_num, para_idx, text))
+                    ctc_obs_hits.append(((ctc_val, ctc_val), page_num, para_idx, text))
                     seen_ctc_spans.append(span)
             except ValueError:
                 pass
@@ -1061,7 +1459,7 @@ def parse_notice_pages(
             try:
                 ctc_val = float(any_m.group(1))
                 if 1.0 <= ctc_val <= 200.0:
-                    ctc_hits.append((ctc_val, page_num, para_idx, text))
+                    ctc_obs_hits.append(((ctc_val, ctc_val), page_num, para_idx, text))
                     seen_ctc_spans.append(span)
             except ValueError:
                 pass
@@ -1097,6 +1495,18 @@ def parse_notice_pages(
             for d_label, d_pat in _DOC_PATTERNS:
                 if d_pat.search(text) and d_label not in found_docs:
                     found_docs[d_label] = (page_num, para_idx, text)
+
+    # Fallback when PDF block ordering places "Interview Rounds:" after the numbered stages
+    if len(numbered_stages_ordered) < 2:
+        by_page: Dict[int, List[Tuple[int, int, str]]] = {}
+        for item in paragraphs:
+            by_page.setdefault(item[0], []).append(item)
+        for pg_num in sorted(by_page.keys()):
+            fallback_stages, fallback_src = _extract_page_numbered_stages(by_page[pg_num])
+            if len(fallback_stages) >= 2 and fallback_src is not None:
+                numbered_stages_ordered = fallback_stages
+                numbered_stages_src = fallback_src
+                break
 
     # Deduplicate generic "Technical Interview" if numbered Tech 1/2 exist
     if "Technical Interview 1" in found_rounds and "Technical Interview" in found_rounds:
@@ -1150,7 +1560,47 @@ def parse_notice_pages(
     degree_pct_field = _resolve_numeric_field(
         degree_pct_hits, "eligibility.min_percentage_cutoff", "minimum degree percentage"
     )
-    ctc_field = _resolve_numeric_field(ctc_hits, "compensation.annual_ctc_lpa", "annual CTC (LPA)")
+
+    # Resolve annual CTC safely (salary ranges like 5–8 LPA are ONE observation, never a conflict!)
+    ctc_min_field = _missing_field()
+    ctc_max_field = _missing_field()
+    if not ctc_obs_hits:
+        ctc_field = _missing_field()
+    else:
+        distinct_ctc: Dict[Tuple[float, float], Tuple[int, int, str]] = {}
+        for pair, pg, pr, txt in ctc_obs_hits:
+            if pair not in distinct_ctc:
+                distinct_ctc[pair] = (pg, pr, txt)
+        if len(distinct_ctc) == 1:
+            (lo, hi), (pg, pr, txt) = next(iter(distinct_ctc.items()))
+            ctc_field = _field(lo, source_text=txt, page=pg, paragraph=pr, confidence=0.88, status="Unverified")
+            if lo < hi:
+                ctc_min_field = _field(lo, source_text=txt, page=pg, paragraph=pr, confidence=0.88, status="Unverified")
+                ctc_max_field = _field(hi, source_text=txt, page=pg, paragraph=pr, confidence=0.88, status="Unverified")
+        else:
+            sources = [
+                {
+                    "value": (lo if lo == hi else f"{lo:g}-{hi:g}"),
+                    "page": pg,
+                    "paragraph": pr,
+                    "source_text": txt[:200],
+                }
+                for (lo, hi), (pg, pr, txt) in distinct_ctc.items()
+            ]
+            conflicts.append(
+                {
+                    "field": "compensation.annual_ctc_lpa",
+                    "label": "annual CTC (LPA)",
+                    "reason": "Multiple conflicting annual CTC (LPA) values found in the notice.",
+                    "sources": sources,
+                }
+            )
+            (first_lo, first_hi), (pg, pr, txt) = next(iter(distinct_ctc.items()))
+            ctc_field = _field(first_lo, source_text=txt, page=pg, paragraph=pr, confidence=0.45, status="Conflicting")
+            if first_lo < first_hi:
+                ctc_min_field = _field(first_lo, source_text=txt, page=pg, paragraph=pr, confidence=0.45, status="Conflicting")
+                ctc_max_field = _field(first_hi, source_text=txt, page=pg, paragraph=pr, confidence=0.45, status="Conflicting")
+
     base_field = _resolve_numeric_field(base_hits, "compensation.base_salary_lpa", "base salary (LPA)")
     stipend_field = _resolve_numeric_field(stipend_hits, "compensation.monthly_stipend_inr", "monthly stipend (INR)")
 
@@ -1317,11 +1767,13 @@ def parse_notice_pages(
     elif any(k in role_str for k in ("data", "ml", "ai", "analyst")):
         job_category = _field("Data / AI Engineering", source_text=role_title.get("source_text"), page=role_title.get("page"), paragraph=role_title.get("paragraph"), confidence=0.8, status="Unverified")
 
-    # Package summary (strictly distinguishes monthly stipend vs annual CTC)
+    # Package summary (strictly distinguishes monthly stipend vs annual CTC / CTC range)
     pkg_parts: List[str] = []
     if stipend_field["value"] is not None:
         pkg_parts.append(f"₹{int(stipend_field['value']):,}/month (Internship Stipend)")
-    if ctc_field["value"] is not None:
+    if ctc_min_field["value"] is not None and ctc_max_field["value"] is not None:
+        pkg_parts.append(f"₹{ctc_min_field['value']:g}–{ctc_max_field['value']:g} LPA (Annual CTC)")
+    elif ctc_field["value"] is not None:
         pkg_parts.append(f"₹{ctc_field['value']:g} LPA (Annual CTC)")
     if base_field["value"] is not None:
         pkg_parts.append(f"₹{base_field['value']:g} LPA (Annual Base)")
@@ -1338,8 +1790,18 @@ def parse_notice_pages(
         else _missing_field()
     )
 
-    rounds_field = (
-        _field(
+    if numbered_stages_ordered and numbered_stages_src is not None:
+        rounds_field = _field(
+            numbered_stages_ordered,
+            source_text=numbered_stages_src[2],
+            page=numbered_stages_src[0],
+            paragraph=numbered_stages_src[1],
+            confidence=0.9,
+            status="Unverified",
+        )
+        round_count_val = len(numbered_stages_ordered)
+    elif found_rounds:
+        rounds_field = _field(
             list(found_rounds.keys()),
             source_text=next(iter(found_rounds.values()))[2],
             page=next(iter(found_rounds.values()))[0],
@@ -1347,9 +1809,10 @@ def parse_notice_pages(
             confidence=0.85,
             status="Unverified",
         )
-        if found_rounds
-        else _missing_field()
-    )
+        round_count_val = len(found_rounds)
+    else:
+        rounds_field = _missing_field()
+        round_count_val = 0
 
     docs_field = (
         _field(
@@ -1364,6 +1827,19 @@ def parse_notice_pages(
         else _missing_field()
     )
 
+    role_titles_field = (
+        _field(
+            role_titles_list,
+            source_text=role_title.get("source_text"),
+            page=role_title.get("page"),
+            paragraph=role_title.get("paragraph"),
+            confidence=role_title.get("confidence", 0.9),
+            status=role_title.get("status", "Unverified"),
+        )
+        if role_titles_list
+        else _missing_field()
+    )
+
     structured_data: Dict[str, Any] = {
         "company": {
             "company_name": company_name,
@@ -1372,6 +1848,7 @@ def parse_notice_pages(
         },
         "opportunity": {
             "role_title": role_title,
+            "role_titles": role_titles_field,
             "opportunity_type": opportunity_type_field,
             "job_category": job_category,
             "job_description": job_description,
@@ -1422,6 +1899,8 @@ def parse_notice_pages(
         "compensation": {
             "package_summary": package_summary,
             "annual_ctc_lpa": ctc_field,
+            "annual_ctc_min_lpa": ctc_min_field,
+            "annual_ctc_max_lpa": ctc_max_field,
             "base_salary_lpa": base_field,
             "monthly_stipend_inr": stipend_field,
             "internship_duration": duration_field,
@@ -1432,7 +1911,7 @@ def parse_notice_pages(
             "deadline_iso": deadline_iso,
             "registration_link": reg_link,
             "selection_rounds": rounds_field,
-            "round_count": _field(len(found_rounds), confidence=0.85, status="Unverified") if found_rounds else _missing_field(),
+            "round_count": _field(round_count_val, confidence=0.88, status="Unverified") if round_count_val else _missing_field(),
             "assessment_details": assessment_field,
             "interview_info": interview_field,
             "required_documents": docs_field,

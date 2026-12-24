@@ -376,21 +376,36 @@ def _build_notice_opportunity(
 
     stipend_val = _field_val(pay_sec, "monthly_stipend_inr")
     ctc_val = _field_val(pay_sec, "annual_ctc_lpa")
+    ctc_min_val = _field_val(pay_sec, "annual_ctc_min_lpa")
+    ctc_max_val = _field_val(pay_sec, "annual_ctc_max_lpa")
     base_val = _field_val(pay_sec, "base_salary_lpa")
     pkg_summary = _field_val(pay_sec, "package_summary")
+    role_titles_raw = _field_val(opp_sec, "role_titles")
+    role_titles_list = (
+        [str(r).strip() for r in role_titles_raw if str(r).strip()]
+        if isinstance(role_titles_raw, list) and role_titles_raw
+        else ([str(role)] if role else [])
+    )
 
     comp_parts: List[str] = []
     if stipend_val is not None:
         comp_parts.append(f"₹{int(float(stipend_val)):,}/month Stipend")
-    if ctc_val is not None:
+    if (
+        ctc_min_val is not None
+        and ctc_max_val is not None
+        and float(ctc_min_val) < float(ctc_max_val)
+    ):
+        comp_parts.append(f"₹{float(ctc_min_val):g}–{float(ctc_max_val):g} LPA CTC")
+    elif ctc_val is not None:
         comp_parts.append(f"₹{float(ctc_val):g} LPA CTC")
-    if base_val is not None and ctc_val is None:
+    if base_val is not None and ctc_val is None and ctc_min_val is None:
         comp_parts.append(f"₹{float(base_val):g} LPA Base")
     comp_display = " · ".join(comp_parts) if comp_parts else (str(pkg_summary) if pkg_summary else "Not disclosed")
+    has_ctc = ctc_val is not None or ctc_min_val is not None
     comp_type = (
         "stipend_and_ctc"
-        if (stipend_val is not None and ctc_val is not None)
-        else ("stipend" if stipend_val is not None else ("annual_ctc" if (ctc_val is not None or base_val is not None) else "unknown"))
+        if (stipend_val is not None and has_ctc)
+        else ("stipend" if stipend_val is not None else ("annual_ctc" if (has_ctc or base_val is not None) else "unknown"))
     )
 
     grad_years = _field_val(elig_sec, "graduation_year")
@@ -458,6 +473,7 @@ def _build_notice_opportunity(
         "saved_opportunity_id": saved_rec.id if saved_rec else None,
         "company": company,
         "title": role,
+        "role_titles": role_titles_list,
         "notice_title": notice.title,
         "opportunity_type": opp_type,
         "opportunity_type_label": OPPORTUNITY_TYPE_LABELS[opp_type],
@@ -474,7 +490,13 @@ def _build_notice_opportunity(
         "compensation_display": comp_display,
         "compensation_type": comp_type,
         "monthly_stipend_inr": float(stipend_val) if stipend_val is not None else None,
-        "annual_ctc_lpa": float(ctc_val) if ctc_val is not None else None,
+        "annual_ctc_lpa": (
+            float(ctc_min_val)
+            if ctc_min_val is not None
+            else (float(ctc_val) if ctc_val is not None else None)
+        ),
+        "annual_ctc_min_lpa": float(ctc_min_val) if ctc_min_val is not None else None,
+        "annual_ctc_max_lpa": float(ctc_max_val) if ctc_max_val is not None else None,
         "base_salary_lpa": float(base_val) if base_val is not None else None,
         "graduation_years": grad_years_list,
         "graduation_year_display": grad_display,
@@ -1102,7 +1124,16 @@ def build_unified_opportunities_feed(
             if ms is None or ms < min_stipend_inr:
                 continue
         if min_ctc_lpa is not None:
-            ctc = it.get("annual_ctc_lpa") or it.get("base_salary_lpa")
+            # Use guaranteed minimum floor (annual_ctc_min_lpa) when a salary range exists
+            ctc = (
+                it.get("annual_ctc_min_lpa")
+                if it.get("annual_ctc_min_lpa") is not None
+                else (
+                    it.get("annual_ctc_lpa")
+                    if it.get("annual_ctc_lpa") is not None
+                    else it.get("base_salary_lpa")
+                )
+            )
             if ctc is None or ctc < min_ctc_lpa:
                 continue
         if kw_q:

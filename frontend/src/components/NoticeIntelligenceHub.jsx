@@ -17,6 +17,10 @@ import {
   uploadNoticeFile,
   uploadNoticeText,
 } from "../services/agentApi.js";
+import {
+  resolveReviewCompensation,
+  updateReviewCtcField,
+} from "../utils/noticeReviewHelpers.js";
 
 const OPPORTUNITY_TYPE_OPTIONS = [
   { value: "ON_CAMPUS", label: "On-Campus" },
@@ -227,10 +231,19 @@ export default function NoticeIntelligenceHub({ isOfficer = false } = {}) {
     const validOppType = OPPORTUNITY_TYPE_OPTIONS.some((opt) => opt.value === rawOppType)
       ? rawOppType
       : "UNKNOWN";
+    const roleTitlesArr = fval(sd, "opportunity", "role_titles");
+    const hydratedRoleTitle =
+      Array.isArray(roleTitlesArr) && roleTitlesArr.length > 0
+        ? roleTitlesArr.join(", ")
+        : detail.role_title || fval(sd, "opportunity", "role_title") || "";
+    const toNumStr = (sec, key) => {
+      const v = fval(sd, sec, key);
+      return v !== null && v !== undefined ? String(v) : "";
+    };
     setReviewForm({
       title: detail.title || "",
       company_name: detail.company_name || fval(sd, "company", "company_name") || "",
-      role_title: detail.role_title || fval(sd, "opportunity", "role_title") || "",
+      role_title: hydratedRoleTitle,
       opportunity_type: validOppType,
       employment_type: fval(sd, "opportunity", "employment_type") || "",
       work_location: fval(sd, "opportunity", "work_location") || "",
@@ -238,32 +251,19 @@ export default function NoticeIntelligenceHub({ isOfficer = false } = {}) {
       degree_requirements: toListString(fval(sd, "eligibility", "degree_requirements")),
       eligible_branches: toListString(fval(sd, "eligibility", "eligible_branches")),
       excluded_branches: toListString(fval(sd, "eligibility", "excluded_branches")),
-      cgpa_cutoff:
-        fval(sd, "eligibility", "cgpa_cutoff") !== null &&
-        fval(sd, "eligibility", "cgpa_cutoff") !== undefined
-          ? String(fval(sd, "eligibility", "cgpa_cutoff"))
-          : "",
+      cgpa_cutoff: toNumStr("eligibility", "cgpa_cutoff"),
+      min_percentage_cutoff: toNumStr("eligibility", "min_percentage_cutoff"),
+      min_class_10_percentage: toNumStr("eligibility", "min_class_10_percentage"),
+      min_class_12_percentage: toNumStr("eligibility", "min_class_12_percentage"),
       graduation_year: toListString(fval(sd, "eligibility", "graduation_year")),
-      max_active_backlogs:
-        fval(sd, "eligibility", "max_active_backlogs") !== null &&
-        fval(sd, "eligibility", "max_active_backlogs") !== undefined
-          ? String(fval(sd, "eligibility", "max_active_backlogs"))
-          : "",
-      monthly_stipend_inr:
-        fval(sd, "compensation", "monthly_stipend_inr") !== null &&
-        fval(sd, "compensation", "monthly_stipend_inr") !== undefined
-          ? String(fval(sd, "compensation", "monthly_stipend_inr"))
-          : "",
-      annual_ctc_lpa:
-        fval(sd, "compensation", "annual_ctc_lpa") !== null &&
-        fval(sd, "compensation", "annual_ctc_lpa") !== undefined
-          ? String(fval(sd, "compensation", "annual_ctc_lpa"))
-          : "",
-      base_salary_lpa:
-        fval(sd, "compensation", "base_salary_lpa") !== null &&
-        fval(sd, "compensation", "base_salary_lpa") !== undefined
-          ? String(fval(sd, "compensation", "base_salary_lpa"))
-          : "",
+      max_active_backlogs: toNumStr("eligibility", "max_active_backlogs"),
+      max_historical_backlogs: toNumStr("eligibility", "max_historical_backlogs"),
+      max_education_gap_years: toNumStr("eligibility", "max_education_gap_years"),
+      monthly_stipend_inr: toNumStr("compensation", "monthly_stipend_inr"),
+      annual_ctc_lpa: toNumStr("compensation", "annual_ctc_lpa"),
+      annual_ctc_min_lpa: toNumStr("compensation", "annual_ctc_min_lpa"),
+      annual_ctc_max_lpa: toNumStr("compensation", "annual_ctc_max_lpa"),
+      base_salary_lpa: toNumStr("compensation", "base_salary_lpa"),
       application_deadline: fval(sd, "recruitment", "application_deadline") || "",
       deadline_iso: detail.deadline_iso || "",
       registration_link: fval(sd, "recruitment", "registration_link") || "",
@@ -368,53 +368,52 @@ export default function NoticeIntelligenceHub({ isOfficer = false } = {}) {
       };
     };
 
+    const parseOptionalNum = (raw) => {
+      const s = String(raw ?? "").trim();
+      if (s === "") return null;
+      const num = Number(s);
+      return Number.isFinite(num) ? num : null;
+    };
+
+    const roleTitlesParsed = parseListString(reviewForm.role_title);
     setField("company", "company_name", reviewForm.company_name.trim() || null);
-    setField("opportunity", "role_title", reviewForm.role_title.trim() || null);
+    setField("opportunity", "role_title", roleTitlesParsed ? roleTitlesParsed.join(", ").slice(0, 255) : null);
+    setField("opportunity", "role_titles", roleTitlesParsed);
     setField("opportunity", "employment_type", reviewForm.employment_type.trim() || null);
     setField("opportunity", "work_location", reviewForm.work_location.trim() || null);
     setField("opportunity", "work_mode", reviewForm.work_mode.trim() || null);
     setField("eligibility", "degree_requirements", parseListString(reviewForm.degree_requirements));
     setField("eligibility", "eligible_branches", parseListString(reviewForm.eligible_branches));
     setField("eligibility", "excluded_branches", parseListString(reviewForm.excluded_branches));
-    setField("eligibility", "cgpa_cutoff", reviewForm.cgpa_cutoff.trim() !== "" ? Number(reviewForm.cgpa_cutoff) : null);
+    setField("eligibility", "cgpa_cutoff", parseOptionalNum(reviewForm.cgpa_cutoff));
+    setField("eligibility", "min_percentage_cutoff", parseOptionalNum(reviewForm.min_percentage_cutoff));
+    setField("eligibility", "min_class_10_percentage", parseOptionalNum(reviewForm.min_class_10_percentage));
+    setField("eligibility", "min_class_12_percentage", parseOptionalNum(reviewForm.min_class_12_percentage));
     const parsedYears = (parseListString(reviewForm.graduation_year) || [])
       .map((y) => Number(y))
       .filter((y) => Number.isInteger(y) && y >= 2020 && y <= 2035);
     setField("eligibility", "graduation_year", parsedYears.length ? parsedYears : null);
-    setField(
-      "eligibility",
-      "max_active_backlogs",
-      reviewForm.max_active_backlogs.trim() !== "" ? Number(reviewForm.max_active_backlogs) : null
-    );
-    setField(
-      "compensation",
-      "monthly_stipend_inr",
-      reviewForm.monthly_stipend_inr.trim() !== "" ? Number(reviewForm.monthly_stipend_inr) : null
-    );
-    setField(
-      "compensation",
-      "annual_ctc_lpa",
-      reviewForm.annual_ctc_lpa.trim() !== "" ? Number(reviewForm.annual_ctc_lpa) : null
-    );
-    setField(
-      "compensation",
-      "base_salary_lpa",
-      reviewForm.base_salary_lpa.trim() !== "" ? Number(reviewForm.base_salary_lpa) : null
-    );
-    const pkgParts = [];
-    if (reviewForm.monthly_stipend_inr.trim() !== "") {
-      pkgParts.push(`₹${Number(reviewForm.monthly_stipend_inr).toLocaleString()}/month (Stipend)`);
+    setField("eligibility", "max_active_backlogs", parseOptionalNum(reviewForm.max_active_backlogs));
+    setField("eligibility", "max_historical_backlogs", parseOptionalNum(reviewForm.max_historical_backlogs));
+    setField("eligibility", "max_education_gap_years", parseOptionalNum(reviewForm.max_education_gap_years));
+
+    const compResult = resolveReviewCompensation(reviewForm);
+    if (compResult.error) {
+      setError(compResult.error);
+      setSavingReview(false);
+      return;
     }
-    if (reviewForm.annual_ctc_lpa.trim() !== "") {
-      pkgParts.push(`₹${reviewForm.annual_ctc_lpa} LPA (Annual CTC)`);
-    }
-    if (reviewForm.base_salary_lpa.trim() !== "") {
-      pkgParts.push(`₹${reviewForm.base_salary_lpa} LPA (Base)`);
-    }
-    setField("compensation", "package_summary", pkgParts.length ? pkgParts.join(" | ") : null);
+    setField("compensation", "monthly_stipend_inr", compResult.monthly_stipend_inr);
+    setField("compensation", "annual_ctc_lpa", compResult.annual_ctc_lpa);
+    setField("compensation", "annual_ctc_min_lpa", compResult.annual_ctc_min_lpa);
+    setField("compensation", "annual_ctc_max_lpa", compResult.annual_ctc_max_lpa);
+    setField("compensation", "base_salary_lpa", compResult.base_salary_lpa);
+    setField("compensation", "package_summary", compResult.package_summary);
     setField("recruitment", "application_deadline", reviewForm.application_deadline.trim() || null);
     setField("recruitment", "registration_link", reviewForm.registration_link.trim() || null);
-    setField("recruitment", "selection_rounds", parseListString(reviewForm.selection_rounds));
+    const parsedRounds = parseListString(reviewForm.selection_rounds);
+    setField("recruitment", "selection_rounds", parsedRounds);
+    setField("recruitment", "round_count", parsedRounds ? parsedRounds.length : null);
     setField("recruitment", "required_documents", parseListString(reviewForm.required_documents));
 
     try {
@@ -861,6 +860,22 @@ export default function NoticeIntelligenceHub({ isOfficer = false } = {}) {
                   </div>
                 </div>
 
+                {/* Scanned image-only PDF warning (warning-only; no cloud OCR) */}
+                {selectedNotice.document?.is_scanned && !selectedNotice.document?.ocr_used && (
+                  <div
+                    role="alert"
+                    className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-4 text-xs text-amber-100"
+                  >
+                    <p className="font-bold uppercase tracking-wider text-amber-300">
+                      Scanned Image-Only PDF Detected
+                    </p>
+                    <p className="mt-1 leading-relaxed text-amber-100/90">
+                      This PDF appears to be a scanned image without selectable text, and automated OCR is unavailable on this server. No fields have been guessed. Please switch to{" "}
+                      <strong>Paste Email / WhatsApp / JD Text</strong> in the Upload tab to paste extracted text, or upload a text-readable PDF.
+                    </p>
+                  </div>
+                )}
+
                 {/* Conflicts callout */}
                 {Array.isArray(selectedNotice.conflicts) && selectedNotice.conflicts.length > 0 && (
                   <div className="rounded-xl border border-red-500/30 bg-red-500/10 p-4 text-xs">
@@ -944,7 +959,7 @@ export default function NoticeIntelligenceHub({ isOfficer = false } = {}) {
 
                   {[
                     ["company_name", "Company Name", "company", "company_name"],
-                    ["role_title", "Role / Title", "opportunity", "role_title"],
+                    ["role_title", "Role(s) / Title(s) (comma-separated)", "opportunity", "role_title"],
                     ["employment_type", "Employment Type", "opportunity", "employment_type"],
                     ["work_location", "Work Location", "opportunity", "work_location"],
                     ["work_mode", "Work Mode (Remote/Hybrid/Onsite)", "opportunity", "work_mode"],
@@ -952,10 +967,17 @@ export default function NoticeIntelligenceHub({ isOfficer = false } = {}) {
                     ["eligible_branches", "Eligible Branches (comma-separated)", "eligibility", "eligible_branches"],
                     ["excluded_branches", "Excluded Branches (comma-separated)", "eligibility", "excluded_branches"],
                     ["cgpa_cutoff", "Minimum CGPA Cutoff", "eligibility", "cgpa_cutoff"],
+                    ["min_percentage_cutoff", "Min Degree / Engineering %", "eligibility", "min_percentage_cutoff"],
+                    ["min_class_10_percentage", "Min Class 10 %", "eligibility", "min_class_10_percentage"],
+                    ["min_class_12_percentage", "Min Class 12 %", "eligibility", "min_class_12_percentage"],
                     ["graduation_year", "Graduation Year(s) (e.g. 2027)", "eligibility", "graduation_year"],
                     ["max_active_backlogs", "Max Active Backlogs (0 = none)", "eligibility", "max_active_backlogs"],
+                    ["max_historical_backlogs", "Max Historical Backlogs", "eligibility", "max_historical_backlogs"],
+                    ["max_education_gap_years", "Max Education Gap (Years)", "eligibility", "max_education_gap_years"],
                     ["monthly_stipend_inr", "Monthly Stipend (INR)", "compensation", "monthly_stipend_inr"],
                     ["annual_ctc_lpa", "Annual CTC (LPA)", "compensation", "annual_ctc_lpa"],
+                    ["annual_ctc_min_lpa", "Annual CTC Min (LPA, range)", "compensation", "annual_ctc_min_lpa"],
+                    ["annual_ctc_max_lpa", "Annual CTC Max (LPA, range)", "compensation", "annual_ctc_max_lpa"],
                     ["base_salary_lpa", "Annual Base Salary (LPA)", "compensation", "base_salary_lpa"],
                     ["application_deadline", "Deadline Text", "recruitment", "application_deadline"],
                     ["deadline_iso", "Confirmed Deadline ISO (YYYY-MM-DD)", "recruitment", "application_deadline"],
@@ -977,7 +999,18 @@ export default function NoticeIntelligenceHub({ isOfficer = false } = {}) {
                           type="text"
                           disabled={!canEditSelectedNotice}
                           value={reviewForm[fieldKey] ?? ""}
-                          onChange={(e) => setReviewForm((f) => ({ ...f, [fieldKey]: e.target.value }))}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            if (
+                              fieldKey === "annual_ctc_lpa" ||
+                              fieldKey === "annual_ctc_min_lpa" ||
+                              fieldKey === "annual_ctc_max_lpa"
+                            ) {
+                              setReviewForm((f) => updateReviewCtcField(f, fieldKey, val));
+                            } else {
+                              setReviewForm((f) => ({ ...f, [fieldKey]: val }));
+                            }
+                          }}
                           placeholder="Not specified"
                           className="w-full rounded-lg border border-slate-700 bg-[#101a2d] px-2.5 py-1.5 text-xs text-white outline-none focus:border-indigo-500 disabled:cursor-not-allowed disabled:opacity-60"
                         />
