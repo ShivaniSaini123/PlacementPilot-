@@ -1,0 +1,53 @@
+name: Restore PlacementPilot Demo Officer
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  restore-demo-officer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: .
+    env:
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      DEMO_OFFICER_PASSWORD: ${{ secrets.DEMO_OFFICER_PASSWORD }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r backend/requirements.txt
+
+      - name: Validate required secrets without printing them
+        run: |
+          python - <<'PY'
+          import os
+          from sqlalchemy.engine import make_url
+
+          raw = os.environ.get("DATABASE_URL", "").strip()
+          password = os.environ.get("DEMO_OFFICER_PASSWORD", "")
+          if not raw:
+              raise SystemExit("Missing GitHub Actions secret: DATABASE_URL")
+          if not password:
+              raise SystemExit("Missing GitHub Actions secret: DEMO_OFFICER_PASSWORD")
+          url = make_url(raw)
+          if url.get_backend_name() != "postgresql":
+              raise SystemExit("DATABASE_URL must point to PostgreSQL")
+          print(f"Database target verified: host={url.host}, database={url.database}")
+          PY
+
+      - name: Restore demo officer and sample demo data
+        run: |
+          python backend/scripts/bootstrap_institution.py seed-demo-officer --reset-password
