@@ -623,3 +623,117 @@ def test_failed_review_rolls_back_without_bumping_version_or_corrupting_notice(
     assert after_fail["status"] == "draft_review"
     assert isolated_test_db.query(NoticeEligibilityEvaluationRecord).count() == eval_count_before
     assert isolated_test_db.query(NoticeVersionRecord).count() == ver_count_before
+
+
+def test_archived_reupload_and_cross_notice_conflict_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+    isolated_test_db: Session,
+    tmp_path: Path,
+) -> None:
+    """Verify:
+    1. Archiving a notice and re-uploading the same PDF creates a fresh extraction (not duplicate).
+    2. Unapproved draft_review notices do not inject cross-notice conflicts into new uploads.
+    3. Approved notices for a different role or batch do not inject conflicts.
+    4. Approved notices with equivalent date formats do not inject conflicts.
+    """
+    monkeypatch.setattr("app.services.notice_extractor.UPLOADS_DIR", tmp_path)
+    inst = _seed_institution(isolated_test_db, "Iso Fix Campus", "INST-ISO-FIX")
+    officer = _seed_user(
+        isolated_test_db,
+        inst=inst,
+        email="officer@iso-fix.edu",
+        name="Officer Iso Fix",
+        role=InstitutionRole.PLACEMENT_OFFICER.value,
+    )
+    client = TestClient(app)
+
+    # 1. Upload, archive, and re-upload exact same PDF -> fresh notice (duplicate=False)
+    pdf_bytes = _make_pdf_bytes(
+        "Company: ArchiveCheckCo\nRole: GET\nBatch: 2027\nRegistration Deadline: 23rd Oct 2026\n"
+    )
+    up1 = client.post(
+        "/api/notices/upload",
+        headers=officer["headers"],
+        files={"file": ("archive_check.pdf", pdf_bytes, "application/pdf")},
+    )
+    assert up1.status_code == 200
+    assert up1.json()["duplicate"] is False
+    first_id = up1.json()["notice"]["notice_id"]
+
+    # Archive first notice directly via DB (or officer endpoint)
+    rec1 = isolated_test_db.query(PlacementNoticeRecord).filter_by(notice_id=first_id).first()
+    assert rec1 is not None
+    rec1.status = "archived"
+    isolated_test_db.commit()
+
+    up2 = client.post(
+        "/api/notices/upload",
+        headers=officer["headers"],
+        files={"file": ("archive_check_reupload.pdf", pdf_bytes, "application/pdf")},
+    )
+    assert up2.status_code == 200
+    assert up2.json()["duplicate"] is False
+    second_id = up2.json()["notice"]["notice_id"]
+    assert second_id != first_id
+
+    # 2. Uploading a second notice while the first is still draft_review -> NO cross-notice conflict
+    up_draft_2 = client.post(
+        "/api/notices/text",
+        headers=officer["headers"],
+        json={
+            "title": "ArchiveCheckCo Second Draft",
+            "text": (
+                "Company: ArchiveCheckCo\n"
+                "Role: GET\n"
+                "Batch: 2027\n"
+                "Minimum CGPA: 8.5\n"
+                "Registration Deadline: 28 Oct 2026\n"
+            ),
+        },
+    )
+    assert up_draft_2.status_code == 200
+    assert up_draft_2.json()["notice"]["conflicts"] == []
+
+    # Approve the second notice (GET, 2027, CGPA 8.5, 2026-10-28)
+    r_app = client.put(
+        f"/api/notices/{up_draft_2.json()['notice']['notice_id']}/review",
+        headers=officer["headers"],
+        json={"approve": True},
+    )
+    assert r_app.status_code == 200
+
+    # 3. Different role against approved notice -> NO conflict
+    up_diff_role = client.post(
+        "/api/notices/text",
+        headers=officer["headers"],
+        json={
+            "title": "ArchiveCheckCo Analyst",
+            "text": (
+                "Company: ArchiveCheckCo\n"
+                "Role: Business Analyst\n"
+                "Batch: 2027\n"
+                "Minimum CGPA: 6.0\n"
+                "Registration Deadline: 30 Oct 2026\n"
+            ),
+        },
+    )
+    assert up_diff_role.status_code == 200
+    assert up_diff_role.json()["notice"]["conflicts"] == []
+
+    # 4. Same company + role + batch with equivalent date format -> NO conflict
+    up_equiv_date = client.post(
+        "/api/notices/text",
+        headers=officer["headers"],
+        json={
+            "title": "ArchiveCheckCo Equiv Date",
+            "text": (
+                "Company: ArchiveCheckCo\n"
+                "Role: GET\n"
+                "Batch: 2027\n"
+                "Minimum CGPA: 8.5\n"
+                "Registration Deadline: 28/10/2026\n"
+            ),
+        },
+    )
+    assert up_equiv_date.status_code == 200
+    assert up_equiv_date.json()["notice"]["conflicts"] == []

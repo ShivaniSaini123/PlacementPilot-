@@ -227,6 +227,7 @@ def _find_duplicate_notice(
             NoticeDocumentRecord.institution_id == auth.institution_id,
             NoticeDocumentRecord.sha256_hash == sha256_hash,
             PlacementNoticeRecord.institution_id == auth.institution_id,
+            PlacementNoticeRecord.status != "archived",
         )
     )
     if auth.is_officer:
@@ -525,12 +526,16 @@ def _create_notice_from_extracted(
 
         parsed = parse_notice_pages(extracted_doc["pages"], filename=original_filename)
 
-        existing_notices = get_visible_notices_query(
-            db,
-            user_id=auth.user_id,
-            institution_id=auth.institution_id,
-            is_officer=auth.is_officer,
-        ).all()
+        existing_notices = (
+            get_visible_notices_query(
+                db,
+                user_id=auth.user_id,
+                institution_id=auth.institution_id,
+                is_officer=auth.is_officer,
+            )
+            .filter(PlacementNoticeRecord.status == "approved")
+            .all()
+        )
         cross_conflicts = detect_cross_notice_conflicts(
             new_company=parsed["company_name"],
             new_structured=parsed["structured_data"],
