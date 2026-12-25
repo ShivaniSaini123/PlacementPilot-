@@ -614,31 +614,63 @@ _HIST_BACKLOG_MAX_RE = re.compile(
     re.IGNORECASE,
 )
 _CLASS_10_12_BOTH_RE = re.compile(
-    r"(?:min(?:imum)?\s+)?(\d{2}(?:\.\d{1,2})?)\s*%\s*(?:or\s+above\s+)?(?:(?:in|across|for)\s+)?(?:(?:class\s*)?10(?:th)?\s*(?:and|&|/|,)\s*(?:class\s*)?12(?:th)?|x\s*(?:and|&|/)\s*xii|throughout)\b",
+    r"(?:min(?:imum)?\s+)?(\d{2}(?:\.\d{1,2})?)\s*%"
+    r"(?:\s*(?:(?:or|and|&)\s+(?:above|more|higher)|aggregate|marks|or\s+equivalent\s+cgpa))*"
+    r"(?:\s*(?:in|across|for|of))?\s+"
+    r"(?:(?:class\s*)?(?:10(?:th)?|x(?:th)?)\s*(?:and|&|/|,)\s*(?:class\s*)?(?:12(?:th)?|xii(?:th)?)|throughout)\b",
+    re.IGNORECASE,
+)
+_CLASS_10_12_LABEL_FIRST_RE = re.compile(
+    r"(?:class\s*)?(?:10(?:th)?|x(?:th)?)\s*(?:and|&|/|,)\s*(?:class\s*)?(?:12(?:th)?|xii(?:th)?)"
+    r"((?:\s*(?:,|&|/|and)\s*(?:diploma(?:\s*\([^)\n]{1,25}\))?|engineering|graduation|b\.?\s*tech|b\.?\s*e\.?|m\.?\s*tech|degree|ug|undergraduate))*)"
+    r"\s*(?:percentage|marks|aggregate|score|cutoff)?\s*"
+    r"(?:[:\-–]|>=|>|≥|\bof\b|\bmin(?:imum)?\.?\b)\s*(?:min(?:imum)?\.?\s*|>=|>|≥|at\s+least\s+)?(\d{2}(?:\.\d{1,2})?)\s*%",
     re.IGNORECASE,
 )
 _CLASS_10_RE = re.compile(
-    r"(?:(?:class\s*)?10(?:th)?|ssc|matric(?:ulation)?)\s*(?:percentage|marks|aggregate|score|cutoff)?\s*(?:>=|>|:|-|–|of|min(?:imum)?)?\s*(\d{2}(?:\.\d{1,2})?)\s*%|(\d{2}(?:\.\d{1,2})?)\s*%\s*(?:or\s+above\s+)?in\s+(?:class\s*)?10(?:th)?\b",
+    r"(?:(?:class\s*)?(?:10(?:th)?|x(?:th)?)|ssc|matric(?:ulation)?)\s*(?:percentage|marks|aggregate|score|cutoff)?(?:\s*(?:[:\-–=]|>=|>|≥|\bof\b|\bmin(?:imum)?\.?\b))*\s*(\d{2}(?:\.\d{1,2})?)\s*%|"
+    r"(\d{2}(?:\.\d{1,2})?)\s*%(?:\s*(?:(?:or|and|&)\s+(?:above|more|higher)|aggregate|marks))*\s+(?:in|for)\s+(?:class\s*)?(?:10(?:th)?|x(?:th)?)\b",
     re.IGNORECASE,
 )
 _CLASS_12_RE = re.compile(
-    r"(?:(?:class\s*)?12(?:th)?|hsc|intermediate)\s*(?:percentage|marks|aggregate|score|cutoff)?\s*(?:>=|>|:|-|–|of|min(?:imum)?)?\s*(\d{2}(?:\.\d{1,2})?)\s*%|(\d{2}(?:\.\d{1,2})?)\s*%\s*(?:or\s+above\s+)?in\s+(?:class\s*)?12(?:th)?\b",
+    r"(?:(?:class\s*)?(?:12(?:th)?|xii(?:th)?)|hsc|intermediate)\s*(?:percentage|marks|aggregate|score|cutoff)?(?:\s*(?:[:\-–=]|>=|>|≥|\bof\b|\bmin(?:imum)?\.?\b))*\s*(\d{2}(?:\.\d{1,2})?)\s*%|"
+    r"(\d{2}(?:\.\d{1,2})?)\s*%(?:\s*(?:(?:or|and|&)\s+(?:above|more|higher)|aggregate|marks))*\s+(?:in|for)\s+(?:class\s*)?(?:12(?:th)?|xii(?:th)?)\b",
     re.IGNORECASE,
 )
 _GAP_ZERO_RE = re.compile(
-    r"\b(no\s+(?:education(?:al)?|academic|study)\s+gap|zero\s+(?:education(?:al)?|academic)\s+gap|0\s+years?\s+(?:education(?:al)?|academic)?\s*gap)\b",
+    r"\b(no\s+(?:education(?:al)?|academic|study)\s+(?:gap|break)|"
+    r"no\s+gap\s+(?:allowed|in\s+(?:education|academics?|studies))|"
+    r"no\s+(?:year\s+drop|drop\s+year|academic\s+break)|"
+    r"zero\s+(?:education(?:al)?|academic|study)?\s*gap|"
+    r"0\s+(?:years?\s+)?(?:education(?:al)?|academic|study)?\s*gap)\b",
     re.IGNORECASE,
 )
 _GAP_MAX_RE = re.compile(
-    r"\b(?:max(?:imum)?|up\s*to|at\s+most|<=|not\s+(?:have\s+)?(?:a\s+total\s+of\s+)?more\s+than|no\s+more\s+than)\s*(\d+)\s*years?\s*(?:of\s+)?(?:education(?:al)?|academic|study)?\s*gap\b|\b(?:education(?:al)?|academic)\s+gap\s*[:\-–]\s*(?:max(?:imum)?\s+)?(\d+)\s*years?\b",
+    r"\b(?:max(?:imum)?\.?|up\s*to|at\s+most|<=|not\s+(?:have\s+)?(?:a\s+total\s+of\s+)?more\s+than|no\s+more\s+than)\s*(\d+)\s*years?\s*(?:of\s+)?(?:education(?:al)?|academic|study)?\s*gap\b|"
+    r"\b(?:(?:education(?:al)?|academic|study)\s+)?gap\s+of\s+(?:(?:max(?:imum)?\.?|up\s*to|at\s+most|<=|not\s+more\s+than|no\s+more\s+than)\s*)?(\d+)\s*years?\b|"
+    r"\b(\d+)\s*years?\s*(?:of\s+)?(?:education(?:al)?|academic|study)?\s*gap\s+(?:allowed|permitted|acceptable|max(?:imum)?\.?)\b|"
+    r"\b(?:education(?:al)?|academic|study)\s+(?:gap|break(?:\s+in\s+(?:studies|education))?)(?:\s+allowed)?\s*[:\-–]\s*(?:(?:max(?:imum)?\.?|up\s*to|at\s+most|<=)\s*)?(\d+)(?:\s*years?)?\b|"
+    r"\b(?:max(?:imum)?\.?|up\s*to|at\s+most|<=)\s*(?:education(?:al)?|academic|study)?\s*gap\s*(?:of|:)?\s*(\d+)\s*years?\b|"
+    r"\byear\s+drop\s*[:\-–]?\s*(?:(?:max(?:imum)?\.?|up\s*to|at\s+most|<=)\s*)?(\d+)\s*years?\b",
     re.IGNORECASE,
 )
 _DEGREE_PCT_RE = re.compile(
-    r"(?:min(?:imum)?\s+)?(\d{2}(?:\.\d{1,2})?)\s*%\s*(?:or\s+above\s+)?(?:in\s+)?(?:graduation|b\.?\s*tech|b\.?\s*e\.?|m\.?\s*tech|degree|engineering|aggregate\s+in\s+degree)|(?:graduation|degree|b\.?\s*tech|engineering)\s*(?:percentage|aggregate|marks)\s*(?:>=|>|:|-|–|of)?\s*(\d{2}(?:\.\d{1,2})?)\s*%",
+    r"(?:min(?:imum)?\.?\s+)?(\d{2}(?:\.\d{1,2})?)\s*%"
+    r"(?:\s*(?:(?:or|and|&)\s+(?:above|more|higher)|aggregate|marks))*"
+    r"(?:\s+(?:in|across|for))?\s+"
+    r"(?:aggregate\s+in\s+)?(?:graduation|b\.?\s*tech|b\.?\s*e\.?|m\.?\s*tech|degree|engineering|undergraduate|\bug\b)|"
+    r"(?:graduation|degree|b\.?\s*tech|b\.?\s*e\.?|engineering|undergraduate|\bug\b)\s*"
+    r"(?:(?:percentage|aggregate|marks|score|cutoff)\s*(?:[:\-–]|>=|>|≥|\bof\b|\bmin(?:imum)?\.?\b)*|"
+    r"(?:[:\-–]|>=|>|≥|\bmin(?:imum)?\.?\b)\s*(?:min(?:imum)?\.?\s*|>=|>|≥|at\s+least\s+)?)"
+    r"\s*(\d{2}(?:\.\d{1,2})?)\s*%",
     re.IGNORECASE,
 )
 _ACROSS_DEGREE_CUE_RE = re.compile(
-    r"\b(?:and\s+(?:in\s+)?|,\s*(?:and\s+)?(?:in\s+)?)(?:engineering|graduation|b\.?\s*tech|b\.?\s*e\.|degree)\b",
+    r"(?:\band\s+(?:in\s+)?|[,/&]\s*(?:and\s+)?(?:in\s+)?|\b(?:in|across)\s+)(?:engineering|graduation|b\.?\s*tech|b\.?\s*e\.?|degree|undergraduate|\bug\b)\b",
+    re.IGNORECASE,
+)
+_DEGREE_TOKEN_IN_LABEL_RE = re.compile(
+    r"\b(?:engineering|graduation|b\.?\s*tech|b\.?\s*e\.?|m\.?\s*tech|degree|undergraduate|ug)\b",
     re.IGNORECASE,
 )
 
@@ -775,24 +807,68 @@ _DEADLINE_LINE_RE = re.compile(
 )
 _DATE_FORMATS = (
     "%Y-%m-%d",
+    "%Y/%m/%d",
+    "%Y.%m.%d",
     "%d-%m-%Y",
     "%d/%m/%Y",
+    "%d.%m.%Y",
+    "%d-%m-%y",
+    "%d/%m/%y",
+    "%d.%m.%y",
     "%d %B %Y",
     "%d %b %Y",
+    "%d %B %y",
+    "%d %b %y",
+    "%d-%B-%Y",
+    "%d-%b-%Y",
+    "%d-%B-%y",
+    "%d-%b-%y",
+    "%d/%B/%Y",
+    "%d/%b/%Y",
+    "%d/%B/%y",
+    "%d/%b/%y",
     "%B %d, %Y",
     "%b %d, %Y",
     "%B %d %Y",
     "%b %d %Y",
-    "%d.%m.%Y",
+    "%B %d, %y",
+    "%b %d, %y",
+    "%B %d %y",
+    "%b %d %y",
 )
 _MONTH_NAMES_RE_STR = (
     r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|"
-    r"Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
+    r"Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?"
 )
 _DATE_CANDIDATE_RE = re.compile(
-    rf"\b(\d{{4}}-\d{{2}}-\d{{2}}|\d{{1,2}}[-/\.]\d{{1,2}}[-/\.]\d{{4}}|"
-    rf"\d{{1,2}}(?:st|nd|rd|th)?\s+{_MONTH_NAMES_RE_STR},?\s+\d{{4}}|"
-    rf"{_MONTH_NAMES_RE_STR}\s+\d{{1,2}}(?:st|nd|rd|th)?,?\s+\d{{4}})\b",
+    rf"\b(\d{{4}}[-/\.]\d{{1,2}}[-/\.]\d{{1,2}}|"
+    rf"\d{{1,2}}[-/\.]\d{{1,2}}[-/\.]\d{{2,4}}|"
+    rf"\d{{1,2}}(?:st|nd|rd|th)?,?\s+(?:of\s+)?{_MONTH_NAMES_RE_STR},?\s+\d{{2,4}}|"
+    rf"\d{{1,2}}(?:st|nd|rd|th)?[-/]{_MONTH_NAMES_RE_STR}[-/]\d{{2,4}}|"
+    rf"{_MONTH_NAMES_RE_STR}\s+\d{{1,2}}(?:st|nd|rd|th)?,?\s+\d{{2,4}})\b",
+    re.IGNORECASE,
+)
+_MONTH_DAY_RE = re.compile(
+    rf"\b(\d{{1,2}}(?:st|nd|rd|th)?,?\s+(?:of\s+)?{_MONTH_NAMES_RE_STR}|"
+    rf"{_MONTH_NAMES_RE_STR}\s+\d{{1,2}}(?:st|nd|rd|th)?)\b",
+    re.IGNORECASE,
+)
+_DEADLINE_DISCLAIMER_PREFIX_RE = re.compile(
+    r"\b(?:after\s+(?:the\s+)?|beyond\s+(?:the\s+)?|past\s+(?:the\s+)?|miss\s+(?:the\s+)?|"
+    r"extension\s+of\s+(?:the\s+)?|adherence\s+to\s+(?:the\s+)?|post\s+)$",
+    re.IGNORECASE,
+)
+_DEADLINE_DISCLAIMER_VALUE_RE = re.compile(
+    r"^(?:will\s+not|shall\s+not|cannot|can\s+not|won't|are\s+not|is\s+not|"
+    r"is\s+mandatory|is\s+strict|no\s+extension|no\s+late|will\s+be\s+rejected|"
+    r"will\s+be\s+entertained|visiting|themselves|following|as\s+late|reaching)\b",
+    re.IGNORECASE,
+)
+_DEADLINE_TEMPORAL_CUE_RE = re.compile(
+    rf"(?:\d|{_MONTH_NAMES_RE_STR}|\b(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|"
+    r"mon|tue|wed|thu|fri|sat|sun|today|tomorrow|tonight|eod|asap|midnight|noon|"
+    r"tbd|tbc|to\s+be\s+(?:confirmed|announced|decided|notified|updated)|"
+    r"will\s+be\s+(?:announced|notified|updated))\b)",
     re.IGNORECASE,
 )
 _REG_LINK_LINE_RE = re.compile(
@@ -827,12 +903,21 @@ _DOC_PATTERNS = (
 )
 
 
+def _normalize_date_token(token: str) -> str:
+    raw = re.sub(r"(\d+)(?:st|nd|rd|th)\b", r"\1", (token or "").strip(), flags=re.IGNORECASE)
+    raw = re.sub(r"\bof\s+", "", raw, flags=re.IGNORECASE)
+    raw = re.sub(r"\b([A-Za-z]{3,9})\.", r"\1", raw)
+    raw = re.sub(r"\bSept\b", "Sep", raw, flags=re.IGNORECASE)
+    raw = re.sub(r"(\d+),\s+(?=[A-Za-z])", r"\1 ", raw)
+    raw = re.sub(r"\s+", " ", raw).strip()
+    return raw
+
+
 def _try_parse_date_iso(text: str) -> Optional[str]:
     match = _DATE_CANDIDATE_RE.search(text or "")
     if not match:
         return None
-    raw = re.sub(r"(\d+)(?:st|nd|rd|th)\b", r"\1", match.group(1).strip(), flags=re.IGNORECASE)
-    raw = re.sub(r"\bSept\b", "Sep", raw, flags=re.IGNORECASE)
+    raw = _normalize_date_token(match.group(1))
     candidates = [raw]
     raw_no_comma = raw.replace(",", "")
     if raw_no_comma != raw:
@@ -845,6 +930,38 @@ def _try_parse_date_iso(text: str) -> Optional[str]:
             except ValueError:
                 continue
     return None
+
+
+def _try_parse_month_day(text: str) -> Optional[Tuple[int, int]]:
+    match = _MONTH_DAY_RE.search(text or "")
+    if not match:
+        return None
+    raw = _normalize_date_token(match.group(1)).replace(",", "")
+    for fmt in ("%d %B", "%d %b", "%B %d", "%b %d"):
+        try:
+            dt = datetime.strptime(raw, fmt)
+            return (dt.month, dt.day)
+        except ValueError:
+            continue
+    return None
+
+
+def _is_plausible_deadline_value(
+    raw_dl: str,
+    iso_dl: Optional[str],
+    prefix_context: str,
+) -> bool:
+    """Reject prose disclaimers that mention 'deadline'/'closing date' without an actual date/time."""
+    if iso_dl is not None:
+        return True
+    cleaned = (raw_dl or "").strip()
+    if not cleaned:
+        return False
+    if _DEADLINE_DISCLAIMER_PREFIX_RE.search(prefix_context or ""):
+        return False
+    if _DEADLINE_DISCLAIMER_VALUE_RE.match(cleaned):
+        return False
+    return bool(_DEADLINE_TEMPORAL_CUE_RE.search(cleaned))
 
 
 def _parse_stipend_inr(num_str: str, k_flag: Optional[str]) -> Optional[int]:
@@ -1328,23 +1445,40 @@ def parse_notice_pages(
 
         # Class 10 & Class 12 percentage cutoffs (+ across ... engineering aggregate)
         both_m = _CLASS_10_12_BOTH_RE.search(text)
+        lf_m = _CLASS_10_12_LABEL_FIRST_RE.search(text) if not both_m else None
         if both_m:
             try:
                 pct_val = float(both_m.group(1))
                 if 35.0 <= pct_val <= 100.0:
                     class_10_hits.append((pct_val, page_num, para_idx, text))
                     class_12_hits.append((pct_val, page_num, para_idx, text))
-                    if _ACROSS_DEGREE_CUE_RE.search(text[both_m.end() :]):
+                    if re.search(r"\bthroughout\b", both_m.group(0), re.IGNORECASE):
+                        other_cutoff_in_para = bool(
+                            re.search(
+                                r"\b(?:cgpa|cpi|gpa)\b",
+                                text,
+                                re.IGNORECASE,
+                            )
+                            or any(
+                                abs(float(m_p.group(1)) - pct_val) > 1e-6
+                                for m_p in re.finditer(r"(\d{2}(?:\.\d{1,2})?)\s*%", text)
+                            )
+                        )
+                        if not other_cutoff_in_para:
+                            degree_pct_hits.append((pct_val, page_num, para_idx, text))
+                    elif _ACROSS_DEGREE_CUE_RE.search(text[both_m.end() :]):
                         degree_pct_hits.append((pct_val, page_num, para_idx, text))
                     elif not re.search(r"[.!?]\s*$", text.strip()):
                         cont_parts: List[str] = []
-                        for nxt_page, _, nxt_text in paragraphs[p_idx + 1 : p_idx + 3]:
+                        for nxt_page, _, nxt_text in paragraphs[p_idx + 1 : p_idx + 5]:
                             if nxt_page != page_num:
                                 break
                             nt = _strip_zero_width(nxt_text).strip()
                             if not nt or _is_standalone_label(nt) or _KEY_VALUE_LINE_RE.match(nt):
                                 break
                             cont_parts.append(nt)
+                            if re.search(r"[.!?]\s*$", nt):
+                                break
                         if cont_parts:
                             continuation = f"{text[both_m.end() :]} " + " ".join(cont_parts)
                             m_cue = _ACROSS_DEGREE_CUE_RE.search(continuation)
@@ -1359,6 +1493,16 @@ def parse_notice_pages(
                                 if not has_other_cutoff and not crosses_sentence:
                                     evidence_snippet = f"{text} {' '.join(cont_parts)}"[:240]
                                     degree_pct_hits.append((pct_val, page_num, para_idx, evidence_snippet))
+            except ValueError:
+                pass
+        elif lf_m:
+            try:
+                pct_val = float(lf_m.group(2))
+                if 35.0 <= pct_val <= 100.0:
+                    class_10_hits.append((pct_val, page_num, para_idx, text))
+                    class_12_hits.append((pct_val, page_num, para_idx, text))
+                    if _DEGREE_TOKEN_IN_LABEL_RE.search(lf_m.group(1) or ""):
+                        degree_pct_hits.append((pct_val, page_num, para_idx, text))
             except ValueError:
                 pass
         else:
@@ -1383,15 +1527,39 @@ def parse_notice_pages(
                     except ValueError:
                         pass
 
-        # Education gap years
-        if _GAP_ZERO_RE.search(text):
-            edu_gap_hits.append((0, page_num, para_idx, text))
-        else:
-            gap_m = _GAP_MAX_RE.search(text)
-            if gap_m:
-                raw_g = gap_m.group(1) or gap_m.group(2)
-                if raw_g is not None:
-                    edu_gap_hits.append((int(raw_g), page_num, para_idx, text))
+        # Education gap years (including split consecutive paragraphs on the same page)
+        def _extract_gap_from_text(candidate_text: str) -> Tuple[Optional[int], bool]:
+            if _GAP_ZERO_RE.search(candidate_text):
+                return 0, True
+            gap_m_inner = _GAP_MAX_RE.search(candidate_text)
+            if gap_m_inner:
+                raw_g_inner = next((g for g in gap_m_inner.groups() if g is not None), None)
+                if raw_g_inner is not None:
+                    return int(raw_g_inner), False
+            return None, False
+
+        gap_val, _ = _extract_gap_from_text(text)
+        if gap_val is not None:
+            edu_gap_hits.append((gap_val, page_num, para_idx, text))
+        elif not re.search(r"[.!?]\s*$", text.strip()) and re.search(
+            r"\b(?:gap|more\s+than|max(?:imum)?|year\s+drop|break)\b",
+            lower,
+        ):
+            gap_cont_parts: List[str] = []
+            for nxt_page, _, nxt_text in paragraphs[p_idx + 1 : p_idx + 3]:
+                if nxt_page != page_num:
+                    break
+                nt = _strip_zero_width(nxt_text).strip()
+                if not nt or _is_standalone_label(nt) or _KEY_VALUE_LINE_RE.match(nt):
+                    break
+                gap_cont_parts.append(nt)
+                combined_gap = f"{text} {' '.join(gap_cont_parts)}"
+                g_val_cont, _ = _extract_gap_from_text(combined_gap)
+                if g_val_cont is not None:
+                    edu_gap_hits.append((g_val_cont, page_num, para_idx, combined_gap[:240]))
+                    break
+                if re.search(r"[.!?]\s*$", nt):
+                    break
 
         # Experience requirement
         if experience_field["status"] == "Missing":
@@ -1474,12 +1642,14 @@ def parse_notice_pages(
             if dur_m:
                 duration_field = _field(dur_m.group(1).strip(), source_text=text, page=page_num, paragraph=para_idx, confidence=0.82, status="Unverified")
 
-        # Deadlines
+        # Deadlines (reject disclaimer prose without actual date/time cues)
         dl_m = _DEADLINE_LINE_RE.search(text)
         if dl_m:
             dl_raw = dl_m.group(1).strip(" .;-")
             dl_iso = _try_parse_date_iso(dl_raw)
-            deadline_hits.append((dl_raw, dl_iso, page_num, para_idx, text))
+            prefix_ctx = text[max(0, dl_m.start() - 35) : dl_m.start()]
+            if _is_plausible_deadline_value(dl_raw, dl_iso, prefix_ctx):
+                deadline_hits.append((dl_raw, dl_iso, page_num, para_idx, text))
 
         # Selection rounds & assessment / interview details
         for r_label, r_pat in _ROUND_PATTERNS:
@@ -1652,15 +1822,38 @@ def parse_notice_pages(
             status="Missing",
         )
 
-    # Deadlines conflict check
+    # Deadlines conflict check (normalize equivalent date formats & fold year-omitted repeats)
     deadline_field = _missing_field()
     deadline_iso: Optional[str] = None
     if deadline_hits:
         distinct_dl: Dict[str, Tuple[str, int, int, str]] = {}
+        iso_month_days: Dict[Tuple[int, int], str] = {}
         for raw_dl, iso_dl, pg, pr, txt in deadline_hits:
-            key = iso_dl or raw_dl.lower()
-            if key not in distinct_dl:
-                distinct_dl[key] = (raw_dl, pg, pr, txt)
+            if iso_dl is not None:
+                if iso_dl not in distinct_dl:
+                    distinct_dl[iso_dl] = (raw_dl, pg, pr, txt)
+                try:
+                    dt_iso = datetime.strptime(iso_dl, "%Y-%m-%d")
+                    iso_month_days.setdefault((dt_iso.month, dt_iso.day), iso_dl)
+                except ValueError:
+                    pass
+        if distinct_dl:
+            for raw_dl, iso_dl, pg, pr, txt in deadline_hits:
+                if iso_dl is not None:
+                    continue
+                md = _try_parse_month_day(raw_dl)
+                if md is not None and md in iso_month_days:
+                    continue
+                # Keep only non-ISO hits that contain a distinct date/month token
+                if md is not None:
+                    key = raw_dl.lower()
+                    if key not in distinct_dl:
+                        distinct_dl[key] = (raw_dl, pg, pr, txt)
+        else:
+            for raw_dl, iso_dl, pg, pr, txt in deadline_hits:
+                key = raw_dl.lower()
+                if key not in distinct_dl:
+                    distinct_dl[key] = (raw_dl, pg, pr, txt)
         if len(distinct_dl) == 1:
             key, (raw_dl, pg, pr, txt) = next(iter(distinct_dl.items()))
             deadline_iso = key if re.match(r"^\d{4}-\d{2}-\d{2}$", key) else None
@@ -1976,32 +2169,83 @@ def summarize_field_gaps(structured_data: Dict[str, Any]) -> Tuple[List[str], Li
     return missing, ambiguous
 
 
+def _extract_normalized_roles(structured: Dict[str, Any], fallback_role: Optional[str] = None) -> set:
+    opp = (structured or {}).get("opportunity") or {}
+    roles: set = set()
+    rt_meta = opp.get("role_titles")
+    rt_val = rt_meta.get("value") if isinstance(rt_meta, dict) else rt_meta
+    if isinstance(rt_val, list):
+        for r in rt_val:
+            txt = re.sub(r"\s+", " ", str(r or "").strip().lower())
+            if txt:
+                roles.add(txt)
+    if not roles:
+        r_meta = opp.get("role_title")
+        r_val = r_meta.get("value") if isinstance(r_meta, dict) else r_meta
+        raw_role = str(r_val or fallback_role or "").strip()
+        if raw_role:
+            for part in re.split(r"[,;\n•]+", raw_role):
+                txt = re.sub(r"\s+", " ", part.strip().lower())
+                if txt:
+                    roles.add(txt)
+    return roles
+
+
+def _extract_grad_years(structured: Dict[str, Any]) -> set:
+    elig = (structured or {}).get("eligibility") or {}
+    gy_meta = elig.get("graduation_year")
+    gy_val = gy_meta.get("value") if isinstance(gy_meta, dict) else gy_meta
+    years: set = set()
+    if isinstance(gy_val, list):
+        for y in gy_val:
+            try:
+                years.add(int(y))
+            except (TypeError, ValueError):
+                continue
+    elif gy_val is not None:
+        try:
+            years.add(int(gy_val))
+        except (TypeError, ValueError):
+            pass
+    return years
+
+
 def detect_cross_notice_conflicts(
     *,
     new_company: Optional[str],
     new_structured: Dict[str, Any],
     existing_notices: Sequence[Any],
 ) -> List[Dict[str, Any]]:
-    """Compare a newly uploaded notice against earlier notices for the same company to flag conflicts."""
+    """Compare a newly uploaded notice against earlier active notices for the same company, role, and batch."""
     if not new_company or not new_company.strip():
         return []
     norm_company = new_company.strip().lower()
+    new_roles = _extract_normalized_roles(new_structured)
+    new_years = _extract_grad_years(new_structured)
     cross_conflicts: List[Dict[str, Any]] = []
 
     compare_specs = (
-        ("eligibility", "cgpa_cutoff", "CGPA cutoff"),
-        ("eligibility", "max_active_backlogs", "Max active backlogs"),
-        ("compensation", "annual_ctc_lpa", "Annual CTC (LPA)"),
-        ("compensation", "monthly_stipend_inr", "Monthly stipend (INR)"),
-        ("recruitment", "application_deadline", "Application deadline"),
+        ("eligibility", "cgpa_cutoff", "CGPA cutoff", "numeric"),
+        ("eligibility", "max_active_backlogs", "Max active backlogs", "numeric"),
+        ("compensation", "annual_ctc_lpa", "Annual CTC (LPA)", "numeric"),
+        ("compensation", "monthly_stipend_inr", "Monthly stipend (INR)", "numeric"),
+        ("recruitment", "application_deadline", "Application deadline", "date"),
     )
 
     for existing in existing_notices:
+        if getattr(existing, "status", None) == "archived":
+            continue
         ex_company = (getattr(existing, "company_name", None) or "").strip().lower()
         if ex_company != norm_company:
             continue
         ex_data = getattr(existing, "structured_data", None) or {}
-        for section, key, label in compare_specs:
+        old_roles = _extract_normalized_roles(ex_data, getattr(existing, "role_title", None))
+        if new_roles and old_roles and new_roles.isdisjoint(old_roles):
+            continue
+        old_years = _extract_grad_years(ex_data)
+        if new_years and old_years and new_years.isdisjoint(old_years):
+            continue
+        for section, key, label, kind in compare_specs:
             new_f = (new_structured.get(section) or {}).get(key)
             old_f = (ex_data.get(section) or {}).get(key)
             if not isinstance(new_f, dict) or not isinstance(old_f, dict):
@@ -2010,32 +2254,55 @@ def detect_cross_notice_conflicts(
             old_val = old_f.get("value")
             if new_val is None or old_val is None:
                 continue
-            if str(new_val).strip().lower() != str(old_val).strip().lower():
-                new_f["status"] = "Conflicting"
-                cross_conflicts.append(
-                    {
-                        "field": f"{section}.{key}",
-                        "label": label,
-                        "reason": (
-                            f"Conflicting {label} across two notices for {new_company}: "
-                            f"'{old_val}' vs '{new_val}'."
-                        ),
-                        "sources": [
-                            {
-                                "notice_id": getattr(existing, "notice_id", None),
-                                "notice_title": getattr(existing, "title", None),
-                                "value": old_val,
-                                "page": old_f.get("page"),
-                                "source_text": old_f.get("source_text"),
-                            },
-                            {
-                                "notice_id": "current_upload",
-                                "notice_title": "Current uploaded notice",
-                                "value": new_val,
-                                "page": new_f.get("page"),
-                                "source_text": new_f.get("source_text"),
-                            },
-                        ],
-                    }
+            if kind == "numeric":
+                try:
+                    if abs(float(new_val) - float(old_val)) <= 1e-6:
+                        continue
+                except (TypeError, ValueError):
+                    if str(new_val).strip().lower() == str(old_val).strip().lower():
+                        continue
+            elif kind == "date":
+                new_iso = (
+                    (new_structured.get("recruitment") or {}).get("deadline_iso")
+                    or _try_parse_date_iso(str(new_val))
                 )
+                old_iso = (
+                    (ex_data.get("recruitment") or {}).get("deadline_iso")
+                    or getattr(existing, "deadline_iso", None)
+                    or _try_parse_date_iso(str(old_val))
+                )
+                if new_iso and old_iso:
+                    if str(new_iso).strip() == str(old_iso).strip():
+                        continue
+                elif str(new_val).strip().lower() == str(old_val).strip().lower():
+                    continue
+            elif str(new_val).strip().lower() == str(old_val).strip().lower():
+                continue
+            new_f["status"] = "Conflicting"
+            cross_conflicts.append(
+                {
+                    "field": f"{section}.{key}",
+                    "label": label,
+                    "reason": (
+                        f"Conflicting {label} across two notices for {new_company}: "
+                        f"'{old_val}' vs '{new_val}'."
+                    ),
+                    "sources": [
+                        {
+                            "notice_id": getattr(existing, "notice_id", None),
+                            "notice_title": getattr(existing, "title", None),
+                            "value": old_val,
+                            "page": old_f.get("page"),
+                            "source_text": old_f.get("source_text"),
+                        },
+                        {
+                            "notice_id": "current_upload",
+                            "notice_title": "Current uploaded notice",
+                            "value": new_val,
+                            "page": new_f.get("page"),
+                            "source_text": new_f.get("source_text"),
+                        },
+                    ],
+                }
+            )
     return cross_conflicts

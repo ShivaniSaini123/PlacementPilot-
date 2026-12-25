@@ -1026,3 +1026,180 @@ def test_single_newline_wrapped_company_label_preserves_standalone_behavior() ->
 
     colon_company = "Company:\nAcme Corp\nRole: Software Engineer\n"
     assert _parse_text(colon_company)["company_name"] == "Acme Corp"
+
+
+def test_disclaimer_text_is_not_extracted_as_deadline_or_conflict() -> None:
+    parsed = _parse_text(
+        "Company: DisclaimerCo\n"
+        "Registration Link last Date: 23rd Oct 2026 before 11:30 PM\n\n"
+        "\fApplications received after the deadline will not be considered.\n"
+        "No entries will be entertained after the closing date.\n"
+        "Strict adherence to the deadline is mandatory.\n"
+        "Late responses will not be considered.\n"
+    )
+    assert parsed["deadline_iso"] == "2026-10-23"
+    assert parsed["conflicts"] == []
+    assert parsed["structured_data"]["recruitment"]["application_deadline"]["status"] == "Unverified"
+
+    disclaimer_only = _parse_text(
+        "Company: DisclaimerOnlyCo\n"
+        "Applications received after the deadline will not be considered.\n"
+        "No request will be entertained after the closing date.\n"
+    )
+    assert disclaimer_only["deadline_iso"] is None
+    assert disclaimer_only["structured_data"]["recruitment"]["application_deadline"]["value"] is None
+    assert disclaimer_only["conflicts"] == []
+
+    relative_dl = _parse_text(
+        "Company: RelativeCo\n"
+        "Apply by: Tomorrow 5 PM\n"
+    )
+    assert relative_dl["deadline_iso"] is None
+    assert relative_dl["structured_data"]["recruitment"]["application_deadline"]["value"] == "Tomorrow 5 PM"
+    assert relative_dl["structured_data"]["recruitment"]["application_deadline"]["status"] == "Ambiguous"
+
+
+def test_equivalent_date_formats_normalize_without_conflicts() -> None:
+    pairs = [
+        ("23rd October 2026", "23-Oct-2026"),
+        ("23/10/2026", "23 Oct 26"),
+        ("Oct. 23, 2026", "2026-10-23"),
+        ("23rd Oct 2026 before 11:30 PM", "23rd Oct"),
+        ("23rd of October 2026", "23.10.26"),
+    ]
+    for first, second in pairs:
+        parsed = _parse_text(
+            f"Company: DateNormCo\n"
+            f"Registration Deadline: {first}\n\n"
+            f"Last date to apply: {second}\n"
+        )
+        assert parsed["deadline_iso"] == "2026-10-23", f"Failed for pair ({first!r}, {second!r})"
+        assert not any(
+            c["field"] == "recruitment.application_deadline" for c in parsed["conflicts"]
+        ), f"Unexpected conflict for pair ({first!r}, {second!r}): {parsed['conflicts']}"
+
+    diff_dates = _parse_text(
+        "Company: DateDiffCo\n"
+        "Registration Deadline: 23 Oct 2026\n\n"
+        "Last date to apply: 28 Oct 2026\n"
+    )
+    assert any(c["field"] == "recruitment.application_deadline" for c in diff_dates["conflicts"])
+
+
+def test_cross_notice_conflicts_scoping_and_normalization() -> None:
+    from types import SimpleNamespace
+    from app.services.notice_extractor import detect_cross_notice_conflicts
+
+    base_existing = SimpleNamespace(
+        notice_id="old-1",
+        title="Existing Approved",
+        company_name="Acme Corp",
+        role_title="GET",
+        status="approved",
+        deadline_iso="2026-10-23",
+        structured_data={
+            "opportunity": {"role_title": {"value": "GET"}, "role_titles": {"value": ["GET"]}},
+            "eligibility": {
+                "graduation_year": {"value": [2027]},
+                "cgpa_cutoff": {"value": 7.5, "page": 1, "source_text": "Min CGPA 7.5"},
+            },
+            "compensation": {"annual_ctc_lpa": {"value": 5, "page": 1, "source_text": "5 LPA"}},
+            "recruitment": {
+                "application_deadline": {"value": "23rd Oct 2026 before 11:30 PM", "page": 1, "source_text": "dl"},
+                "deadline_iso": "2026-10-23",
+            },
+        },
+    )
+
+    def _new_sd(*, role="GET", years=None, cgpa=7.5, ctc=5.0, deadline="23/10/2026", deadline_iso="2026-10-23"):
+        return {
+            "opportunity": {"role_title": {"value": role}, "role_titles": {"value": [role]}},
+            "eligibility": {
+                "graduation_year": {"value": years or [2027]},
+                "cgpa_cutoff": {"value": cgpa, "status": "Unverified", "page": 1, "source_text": f"Min CGPA {cgpa}"},
+            },
+            "compensation": {
+                "annual_ctc_lpa": {"value": ctc, "status": "Unverified", "page": 1, "source_text": f"{ctc} LPA"},
+            },
+            "recruitment": {
+                "application_deadline": {"value": deadline, "status": "Unverified", "page": 1, "source_text": deadline},
+                "deadline_iso": deadline_iso,
+            },
+        }
+
+    # Equivalent date format & numeric 5 vs 5.0 -> NO conflict
+    assert detect_cross_notice_conflicts(
+        new_company="Acme Corp",
+        new_structured=_new_sd(),
+        existing_notices=[base_existing],
+    ) == []
+
+    # Different role -> NO conflict
+    assert detect_cross_notice_conflicts(
+        new_company="Acme Corp",
+        new_structured=_new_sd(role="Data Analyst", cgpa=8.5, deadline="28/10/2026", deadline_iso="2026-10-28"),
+        existing_notices=[base_existing],
+    ) == []
+
+    # Different graduation year -> NO conflict
+    assert detect_cross_notice_conflicts(
+        new_company="Acme Corp",
+        new_structured=_new_sd(years=[2028], cgpa=8.5, deadline="28/10/2026", deadline_iso="2026-10-28"),
+        existing_notices=[base_existing],
+    ) == []
+
+    # Archived existing notice -> NO conflict
+    archived = SimpleNamespace(**{**base_existing.__dict__, "status": "archived"})
+    assert detect_cross_notice_conflicts(
+        new_company="Acme Corp",
+        new_structured=_new_sd(cgpa=8.5, deadline="28/10/2026", deadline_iso="2026-10-28"),
+        existing_notices=[archived],
+    ) == []
+
+    # Same company + role + batch with genuinely different CGPA & date -> conflict flagged
+    conflicts = detect_cross_notice_conflicts(
+        new_company="Acme Corp",
+        new_structured=_new_sd(cgpa=8.5, deadline="28/10/2026", deadline_iso="2026-10-28"),
+        existing_notices=[base_existing],
+    )
+    fields = {c["field"] for c in conflicts}
+    assert "eligibility.cgpa_cutoff" in fields
+    assert "recruitment.application_deadline" in fields
+
+
+def test_eligibility_percentage_and_education_gap_variants() -> None:
+    pct_cases = [
+        "60% and above in 10th, 12th, and B.Tech",
+        "10th, 12th & Engineering: Minimum 60%",
+        "10th: >= 60%, 12th: min 60%, B.Tech: 60%",
+        "60% throughout with no active backlogs",
+        "Minimum 60% across 10th, 12th, Diploma (if applicable), engineering",
+    ]
+    for text in pct_cases:
+        elig = _parse_text(text)["structured_data"]["eligibility"]
+        assert elig["min_class_10_percentage"]["value"] == 60.0, text
+        assert elig["min_class_12_percentage"]["value"] == 60.0, text
+        assert elig["min_percentage_cutoff"]["value"] == 60.0, text
+        assert elig["cgpa_cutoff"]["value"] is None, text
+
+    # 4-line wrapped PDF eligibility block
+    wrapped = _parse_text(
+        "Minimum 60% across 10th, 12th,\n\n"
+        "and Diploma (if applicable),\n\n"
+        "and in\n\n"
+        "engineering (up to latest semester).\n"
+    )["structured_data"]["eligibility"]
+    assert wrapped["min_class_10_percentage"]["value"] == 60.0
+    assert wrapped["min_class_12_percentage"]["value"] == 60.0
+    assert wrapped["min_percentage_cutoff"]["value"] == 60.0
+
+    # Education gap variants + split paragraph
+    gap_cases = [
+        ("Maximum gap of 2 years allowed.", 2),
+        ("Education Gap: up to 3 years", 3),
+        ("No gap allowed in academics.", 0),
+        ("Candidates must not have a total of more than 3 years of\n\neducation gap.", 3),
+    ]
+    for text, expected in gap_cases:
+        elig = _parse_text(text)["structured_data"]["eligibility"]
+        assert elig["max_education_gap_years"]["value"] == expected, text
